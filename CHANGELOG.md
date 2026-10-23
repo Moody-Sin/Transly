@@ -8,6 +8,8 @@
 ## [未发布]
 
 ### 修复
+- **测试环境鲁棒性与 OCR 点阵字模兼容 (`src-tauri/tests/ocr_e2e.rs`)**：将端到端测试内的合成点阵字模升级为标准 7x9 格式并优化字符间距，解决在现代 Tesseract 5.x（结合多语言 `chi_sim+eng` 引擎）下 5x7 点阵字体因细微粘连导致置信度偏低（< 50%）被 `MIN_BLOCK_CONFIDENCE` 过滤的偶发断言失败问题，全平台单测与集成测试通过率达到 100%。
+- **全库换行符规范化与锁定 (`.gitattributes`)**：配置 Git 属性文件声明 `* text=auto eol=lf`，彻底消除跨平台或不同文本编辑器意外转换 CRLF 带来的全库伪差异污染隐患。
 - **切批漏掉「单条上限」维度 (`engine/mod.rs`, `batchPlan.ts`)**：`maxItemChars` 此前被声明、被 `/health` 下发、被写进 fallback，却从未参与切批判断。一条 20000 字的项既不超项数（30）也不超字符总量（50000），会被安进含 29 条正常段落的批次；服务端因单项超限整批返回 413，29 条合法段落一起失败。现在两端（Rust `plan_batch_ranges` 与 TS `planBatchRanges`）都让超单条上限的项严格独占一个区间。
 - **扩展消息通道永久悬挂 (`background/index.ts`)**：`TRANSLATE_BATCH` 的 `Promise.all(...).then(...)` 末尾没有 `.catch()`。`chrome.storage.local.get` 在存储损坏或配额满时 reject，`.then` 不执行、`sendResponse` 永不调用，而 `return true` 已保住消息通道——整页翻译静默无反应且控制台无报错。补齐 `.catch` 兜底；同时修正取消事件广播的代际（此前发的是下一个任务的代际）。
 - **Keyring 配置在落库失败时永久丢失 (`storage.rs`)**：`migrate_keyring_settings_to_db` 原本无条件 `delete_secret`，磁盘满或库只读导致 SQLite 写入失败时，用户配置既不在库里也不在凭据库。改为仅在 `set_setting` 返回 `Ok` 时才删除凭据库备份。

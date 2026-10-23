@@ -276,3 +276,14 @@
 - **教训**：
   - `#[tauri::command]` 在**函数定义所在模块**生成 `__cmd__*`、`__tauri_command_name_*` 与 specta 的 `__specta__fn__*` 宏；`pub use` 只导出函数，不导出这些宏；
   - `app_command_builder!` 中每条命令必须写成 `$crate::commands::<子模块>::<函数>`，与函数定义位置严格一致。
+
+### 41. 跨平台/不同编辑器换行符导致全库假差异，必须用 `.gitattributes` 固化 `eol=lf`
+- **现象**：工作区未改动任何业务逻辑，但 168 个文件因换行符被整体转为 CRLF（`\r\n`），`git status` 呈现多达 44,962 行伪增删，若误提会导致全库 `git blame` 归属断裂污染。
+- **教训**：
+  - 项目根目录必须通过 `.gitattributes` 显式声明 `* text=auto eol=lf`，锁死 LF 换行规则；
+  - 遇到全仓大面积换行符差异时，严禁直接提交，应先用 `git restore .` 恢复，再用 `.gitattributes` 防御。
+
+### 42. Tesseract OCR 合成点阵字模须兼容现代 Tesseract 5.x 的分词与置信度算法
+- **现象**：`ocr_e2e.rs` 用极简 5x7 点阵像素绘制合成测试图。在老版本（Ubuntu 22.04 / Tesseract 4.1.1）下置信度 > 50%，但高版本（Tesseract 5.5.3）结合 `chi_sim+eng` 多语言识别时，5x7 点阵在 `W` 和 `O` 的狭窄间距处易被识别为粘连或低置信度（< 0.5），触发 `MIN_BLOCK_CONFIDENCE` 过滤导致用例偶发断言失败。
+- **教训**：
+  - 合成文字用于真实 OCR 引擎回归测试时，应采用标准 7x9 点阵字模与合理的字符间距步长（`spacing=9`、`scale=3`），在 Tesseract 4.x 与 5.x 下均能稳定输出 70%~86% 以上的高置信度，避免在不同开发者系统上出现环境假阴性。

@@ -15,6 +15,7 @@ pub struct EnginePool {
     cache: Arc<RwLock<HashMap<String, Arc<dyn TranslateEngine>>>>,
     secret_getter: Option<SecretGetter>,
     app_cache: Option<Arc<TranslationCache>>,
+    generation: Arc<std::sync::atomic::AtomicU64>,
     is_custom_default: bool,
 }
 
@@ -48,6 +49,7 @@ impl EnginePool {
             cache: Arc::new(RwLock::new(HashMap::new())),
             secret_getter: None,
             app_cache: None,
+            generation: Arc::default(),
             is_custom_default: false,
         }
     }
@@ -61,6 +63,7 @@ impl EnginePool {
             cache: Arc::new(RwLock::new(HashMap::new())),
             secret_getter: None,
             app_cache: Some(app_cache),
+            generation: Arc::default(),
             is_custom_default: false,
         }
     }
@@ -75,6 +78,7 @@ impl EnginePool {
             cache: Arc::new(RwLock::new(HashMap::new())),
             secret_getter: Some(getter),
             app_cache: None,
+            generation: Arc::default(),
             is_custom_default: false,
         }
     }
@@ -86,6 +90,7 @@ impl EnginePool {
             cache: Arc::new(RwLock::new(HashMap::new())),
             secret_getter: None,
             app_cache: None,
+            generation: Arc::default(),
             is_custom_default: true,
         }
     }
@@ -104,25 +109,23 @@ impl EnginePool {
             return self.default_engine();
         }
 
-        // 1. 尝试读锁快速获取
-        {
-            let map = self.cache.read().await;
-            if let Some(engine) = map.get(&id_clean) {
-                return engine.clone();
+        use std::sync::atomic::Ordering::Relaxed;
+
+        loop {
+            let generation = {
+                let map = self.cache.read().await;
+                if let Some(engine) = map.get(&id_clean) {
+                    return engine.clone();
+                }
+                self.generation.load(Relaxed)
+            };
+
+            let created = self.create_raw_engine_blocking(&id_clean).await;
+            let mut map = self.cache.write().await;
+            if self.generation.load(Relaxed) == generation {
+                return map.entry(id_clean).or_insert(created).clone();
             }
         }
-
-        // 2. 先在锁外安全执行阻塞凭据读取和引擎构建
-        let created = self.create_raw_engine_blocking(&id_clean).await;
-
-        // 3. 获取写锁写入缓存（双重校验，杜绝重复写入覆盖）
-        let mut map = self.cache.write().await;
-        if let Some(engine) = map.get(&id_clean) {
-            return engine.clone();
-        }
-
-        map.insert(id_clean, created.clone());
-        created
     }
 
     async fn create_raw_engine_blocking(&self, engine_id: &str) -> Arc<dyn TranslateEngine> {
@@ -236,6 +239,8 @@ impl EnginePool {
             .await;
         }
         let mut map = self.cache.write().await;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         map.clear();
     }
 
@@ -243,6 +248,8 @@ impl EnginePool {
     pub async fn invalidate(&self, engine_id: &str) {
         let id = engine_id.trim().to_lowercase();
         let mut map = self.cache.write().await;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         map.remove(&id);
     }
 }
@@ -293,6 +300,36 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn invalidation_discards_engine_built_from_old_credentials() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let get_secret = {
+            let calls = calls.clone();
+            move |_: &str| {
+                if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                    started.send(()).unwrap();
+                    resume_rx.lock().unwrap().recv().unwrap();
+                }
+                Ok(String::new())
+            }
+        };
+        let pool = EnginePool::with_secret_getter(Arc::new(get_secret));
+        let request = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.get_engine("deepl").await }
+        });
+        started_rx.recv().await.unwrap();
+        pool.invalidate("deepl").await;
+        resume.send(()).unwrap();
+        let engine = request.await.unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(Arc::ptr_eq(&engine, &pool.get_engine("deepl").await));
+    }
 
     #[tokio::test]
     async fn test_get_engine_returns_direct_engine() {

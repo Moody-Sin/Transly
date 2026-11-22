@@ -55,31 +55,15 @@ pub async fn translate_document(
         }
     }
 
-    let engine = if let Some(ref name) = engine_name {
-        deps.pool.get_engine(name).await
-    } else {
-        deps.pool.default_engine()
-    };
-
-    let glossary_guard = deps.glossary.read().await;
-    let cache_enabled = deps.cache_controller.is_enabled();
-
-    let pipeline_deps = BatchPipelineDeps {
-        engine: engine.as_ref(),
-        cache: deps.cache.as_ref(),
-        glossary: &glossary_guard,
-        cache_enabled,
-    };
-
     // 注册任务取消信号，支持中途主动打断
-    let registry_key = (window.label().to_string(), task_id);
+    let registry_key = ("document", window.label().to_string(), task_id);
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     if let Ok(mut map) = deps.stream_registry.0.lock() {
         map.insert(registry_key.clone(), cancel_tx);
     }
 
     // RAII 任务退出守卫，确保异常或正常完成均清理取消句柄
-    struct Cleaner(Arc<StreamTaskRegistry>, (String, u32));
+    struct Cleaner(Arc<StreamTaskRegistry>, (&'static str, String, u32));
     impl Drop for Cleaner {
         fn drop(&mut self) {
             if let Ok(mut map) = self.0 .0.lock() {
@@ -91,7 +75,8 @@ pub async fn translate_document(
 
     let win_clone = window.clone();
     let on_progress: DocumentProgressCallback = Box::new(move |done, total, hits| {
-        let _ = win_clone.emit(
+        let _ = win_clone.emit_to(
+            win_clone.label(),
             "document-translate-progress",
             DocumentProgressPayload {
                 task_id,
@@ -102,17 +87,39 @@ pub async fn translate_document(
         );
     });
 
-    let outcome = translate_document_content_with_progress(
-        pipeline_deps,
-        &content,
-        format,
-        &sl,
-        &target_lang,
-        Some(on_progress),
-        Some(&mut cancel_rx),
-    )
-    .await
-    .map_err(|e| TranslateErrorDto::from_error(&e))?;
+    let outcome = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            return Err(TranslateErrorDto::from_error(&Error::Internal(
+                "文档翻译任务已被主动取消".to_string(),
+            )));
+        }
+        result = async {
+    let engine = if let Some(ref name) = engine_name {
+        deps.pool.get_engine(name).await
+    } else {
+        deps.pool.default_engine()
+    };
+
+    let glossary = deps.glossary.read().await.clone();
+    let (cache_enabled, generation) = deps.cache_controller.snapshot();
+
+    let cache_writer = crate::cache_controller::batch_cache_writer(
+            deps.cache_controller.clone(), deps.cache.clone(), generation,
+        );
+    let pipeline_deps = BatchPipelineDeps {
+        engine: engine.as_ref(),
+        cache: deps.cache.as_ref(),
+        glossary: &glossary,
+        cache_enabled,
+        cache_writer: Some(&cache_writer),
+    };
+
+            translate_document_content_with_progress(
+                pipeline_deps, &content, format, &sl, &target_lang, Some(on_progress), None,
+            ).await
+        } => result.map_err(|e| TranslateErrorDto::from_error(&e))?,
+    };
 
     Ok(DocumentTranslateOutcomeDto {
         translated_content: outcome.translated_content,
@@ -132,7 +139,7 @@ pub async fn cancel_document_task(
     registry: tauri::State<'_, Arc<StreamTaskRegistry>>,
 ) -> Result<(), String> {
     if let Ok(mut map) = registry.0.lock() {
-        if let Some(tx) = map.remove(&(window.label().to_string(), task_id)) {
+        if let Some(tx) = map.remove(&("document", window.label().to_string(), task_id)) {
             let _ = tx.send(());
         }
     }

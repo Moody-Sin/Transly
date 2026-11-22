@@ -81,10 +81,19 @@ pub fn parse_txt(content: &str) -> ParsedDocument {
             }
 
             let text_slice = &content[start..end];
+            let mut chunk_start = 0;
+            for (offset, _) in text_slice
+                .char_indices()
+                .step_by(crate::MAX_ITEM_CHARS)
+                .skip(1)
+            {
+                segments.push(TxtSegment::Text(chunks.len()));
+                chunks.push(text_slice[chunk_start..offset].to_string());
+                chunk_start = offset;
+            }
             if !text_slice.is_empty() {
-                let chunk_idx = chunks.len();
-                chunks.push(text_slice.to_string());
-                segments.push(TxtSegment::Text(chunk_idx));
+                segments.push(TxtSegment::Text(chunks.len()));
+                chunks.push(text_slice[chunk_start..].to_string());
                 last_idx = end;
             }
         }
@@ -112,6 +121,15 @@ pub fn parse_txt(content: &str) -> ParsedDocument {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_oversized_paragraph_at_unicode_boundaries() {
+        let text = "字".repeat(crate::MAX_ITEM_CHARS + 1);
+        let (chunks, reconstruct) = parse_txt(&text);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[1], "字");
+        assert_eq!(reconstruct(chunks), text);
+    }
 
     #[test]
     fn test_parse_txt_empty() {

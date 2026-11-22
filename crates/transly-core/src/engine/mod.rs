@@ -6,7 +6,10 @@ pub mod deepl;
 pub mod google;
 pub mod offline;
 pub mod openai;
-pub use batch_pipeline::{translate_batch_with_cache, BatchPipelineDeps, BatchPipelineOutcome};
+pub use batch_pipeline::{
+    translate_batch_with_cache, BatchCacheRows, BatchCacheWrite, BatchPipelineDeps,
+    BatchPipelineOutcome,
+};
 pub use deepl::DeepLEngine;
 pub use google::GoogleWebEngine;
 pub use offline::{OfflineEngine, OfflineEngineStatusDto};

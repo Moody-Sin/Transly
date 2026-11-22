@@ -30,6 +30,8 @@ interface DocumentPanelProps {
   engine: string
 }
 
+let nextDocumentTaskId = 0
+
 export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelProps) {
   const [file, setFile] = useState<{
     name: string
@@ -93,7 +95,7 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
   )
 
   const onDrop = useCallback(
-    (e: React.DragEvent<HTMLDivElement>) => {
+    (e: React.DragEvent<HTMLButtonElement>) => {
       e.preventDefault()
       setIsDragging(false)
       const droppedFiles = e.dataTransfer.files
@@ -104,12 +106,12 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
     [handleFile],
   )
 
-  const onDragOver = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+  const onDragOver = useCallback((e: React.DragEvent<HTMLButtonElement>) => {
     e.preventDefault()
     setIsDragging(true)
   }, [])
 
-  const onDragLeave = useCallback((e: React.DragEvent<HTMLDivElement>) => {
+  const onDragLeave = useCallback((e: React.DragEvent<HTMLButtonElement>) => {
     e.preventDefault()
     setIsDragging(false)
   }, [])
@@ -140,10 +142,19 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
     }
   }, [])
 
+  useEffect(
+    () => () => {
+      const taskId = taskIdRef.current
+      taskIdRef.current = 0
+      if (taskId) void commands.cancelDocumentTask(taskId).catch(console.error)
+    },
+    [],
+  )
+
   const cancelTranslation = useCallback(() => {
     const activeTaskId = taskIdRef.current
-    taskIdRef.current += 1
-    void commands.cancelDocumentTask(activeTaskId)
+    taskIdRef.current = 0
+    if (activeTaskId) void commands.cancelDocumentTask(activeTaskId).catch(console.error)
     setIsTranslating(false)
     setErrorMsg(t.document.cancelled)
   }, [t.document.cancelled])
@@ -151,7 +162,10 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
   const startTranslation = useCallback(async () => {
     if (!file || isTranslating) return
 
-    const taskId = ++taskIdRef.current
+    const taskId = ++nextDocumentTaskId
+    taskIdRef.current = taskId
+    setOutcome(null)
+    setDurationSec(null)
     setIsTranslating(true)
     setErrorMsg(null)
     setProgress(null)
@@ -184,6 +198,7 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
       )
     } finally {
       if (taskId === taskIdRef.current) {
+        taskIdRef.current = 0
         setIsTranslating(false)
       }
     }
@@ -228,8 +243,8 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
 
   const resetAll = () => {
     const activeTaskId = taskIdRef.current
-    taskIdRef.current += 1
-    void commands.cancelDocumentTask(activeTaskId)
+    taskIdRef.current = 0
+    if (activeTaskId) void commands.cancelDocumentTask(activeTaskId).catch(console.error)
     setFile(null)
     setOutcome(null)
     setErrorMsg(null)
@@ -258,7 +273,8 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
 
       {/* 拖拽上传区域 */}
       {!file ? (
-        <div
+        <button
+          type="button"
           data-testid="document-dropzone"
           onDrop={onDrop}
           onDragOver={onDragOver}
@@ -270,16 +286,16 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
               : 'border-slate-300 dark:border-slate-700 bg-slate-50/50 dark:bg-slate-900/50 hover:bg-slate-100/60 dark:hover:bg-slate-800/60'
           }`}
         >
-          <div className="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 mb-3">
-            <UploadCloud className="h-6 w-6" />
-          </div>
-          <p className="text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
+          <span className="flex h-12 w-12 items-center justify-center rounded-full bg-indigo-100 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-400 mb-3">
+            <UploadCloud className="h-6 w-6" aria-hidden="true" />
+          </span>
+          <span className="text-sm font-medium text-slate-700 dark:text-slate-200 mb-1">
             {t.document.dropHint}
-          </p>
-          <p className="text-xs text-slate-500 dark:text-slate-400">
+          </span>
+          <span className="text-xs text-slate-500 dark:text-slate-400">
             {t.document.supportedFormats}
-          </p>
-        </div>
+          </span>
+        </button>
       ) : (
         /* 文件信息卡片与翻译操作 */
         <div className="flex flex-col gap-3 p-4 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg shadow-sm">

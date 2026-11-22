@@ -165,6 +165,7 @@ pub async fn translate_document_content_with_progress<'a>(
     let mut translated_results = Vec::with_capacity(reqs.len());
     let mut total_cache_hits = 0u32;
     let mut successful_chunks = 0u32;
+    let mut first_error = None;
     let total_translatable = reqs.len() as u32;
 
     for (start, end) in ranges {
@@ -187,6 +188,7 @@ pub async fn translate_document_content_with_progress<'a>(
             cache: deps.cache,
             glossary: deps.glossary,
             cache_enabled: deps.cache_enabled,
+            cache_writer: deps.cache_writer,
         };
 
         let outcome = translate_batch_with_cache(sub_deps, batch_reqs).await;
@@ -198,7 +200,8 @@ pub async fn translate_document_content_with_progress<'a>(
                     successful_chunks += 1;
                     translated_results.push(resp.text);
                 }
-                Err(_) => {
+                Err(error) => {
+                    first_error.get_or_insert(error);
                     // 局部失败容错回退为原文
                     translated_results.push(batch_reqs[i].text.clone());
                 }
@@ -208,6 +211,12 @@ pub async fn translate_document_content_with_progress<'a>(
         // 单批完成，通知外部进度（已翻译块数, 待翻总块数, 缓存命中数）
         if let Some(ref mut cb) = on_progress {
             cb(successful_chunks, total_translatable, total_cache_hits);
+        }
+    }
+
+    if successful_chunks == 0 {
+        if let Some(error) = first_error {
+            return Err(error);
         }
     }
 
@@ -234,6 +243,28 @@ pub async fn translate_document_content_with_progress<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn returns_error_when_every_chunk_fails() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let content = serde_json::json!({ "text": "字".repeat(crate::MAX_ITEM_CHARS + 1) });
+        let result = translate_document_content(
+            BatchPipelineDeps {
+                engine: &MockEchoEngine,
+                cache: &cache,
+                glossary: &glossary,
+                cache_enabled: false,
+                cache_writer: None,
+            },
+            &content.to_string(),
+            DocumentFormat::Json,
+            "en",
+            "zh-CN",
+        )
+        .await;
+        assert!(matches!(result, Err(crate::Error::Input(_))));
+    }
     use crate::engine::TranslateEngine;
     use crate::{Glossary, TranslationCache, TranslationResponse};
     use async_trait::async_trait;
@@ -270,6 +301,7 @@ mod tests {
             cache: &cache,
             glossary: &glossary,
             cache_enabled: true,
+            cache_writer: None,
         };
 
         let content = "Hello world.\n\nSecond line.";
@@ -296,6 +328,7 @@ mod tests {
             cache: &cache,
             glossary: &glossary,
             cache_enabled: true,
+            cache_writer: None,
         };
 
         let content = "\
@@ -332,6 +365,7 @@ Second subtitle line.
             cache: &cache,
             glossary: &glossary,
             cache_enabled: true,
+            cache_writer: None,
         };
 
         let mut progress_snapshots = Vec::new();
@@ -370,6 +404,7 @@ Second subtitle line.
             cache: &cache,
             glossary: &glossary,
             cache_enabled: true,
+            cache_writer: None,
         };
 
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();

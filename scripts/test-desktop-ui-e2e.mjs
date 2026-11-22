@@ -204,6 +204,7 @@ const TAURI_MOCK_INIT_SCRIPT = `
 
         case 'translate_document': {
           const { content, format, targetLang, engineName, taskId } = args;
+          if (window.__HOLD_DOCUMENT_TRANSLATION) return new Promise(() => {});
           if (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.emit) {
             setTimeout(() => {
               window.__TAURI__.event.emit('document-translate-progress', {
@@ -1178,7 +1179,14 @@ async function runDesktopUiE2E() {
     fs.writeFileSync(testFilePath, '# Title\\n\\nThis is a test paragraph.', 'utf-8')
 
     try {
-      await docPage.setInputFiles('input[type="file"]', testFilePath)
+      const dropzone = docPage.getByTestId('document-dropzone')
+      await dropzone.focus()
+      for (const key of ['Space', 'Enter']) {
+        const chooserEvent = docPage.waitForEvent('filechooser')
+        await docPage.keyboard.press(key)
+        const chooser = await chooserEvent
+        if (key === 'Enter') await chooser.setFiles(testFilePath)
+      }
       await docPage.waitForSelector('[data-testid="start-document-translate"]')
 
       // 验证文件名与格式显示
@@ -1206,6 +1214,24 @@ async function runDesktopUiE2E() {
         typeof docTranslateCalls[0].args.taskId === 'number',
         '文档翻译必须携带数字类型 taskId',
       )
+
+      await docPage.evaluate(() => {
+        window.__HOLD_DOCUMENT_TRANSLATION = true
+      })
+      await docPage.getByTestId('start-document-translate').click()
+      await docPage.getByTestId('cancel-document-translate').waitFor()
+      await docPage.getByTestId('tab-history').click()
+      await docPage.waitForFunction(() => {
+        const calls = window.__INVOKE_LOGS ?? []
+        const lastTask = calls.filter((call) => call.cmd === 'translate_document').at(-1)
+        return (
+          lastTask &&
+          calls.some(
+            (call) =>
+              call.cmd === 'cancel_document_task' && call.args.taskId === lastTask.args.taskId,
+          )
+        )
+      })
     } finally {
       if (fs.existsSync(testFilePath)) {
         fs.unlinkSync(testFilePath)

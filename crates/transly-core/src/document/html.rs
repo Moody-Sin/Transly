@@ -5,127 +5,179 @@
 
 use super::ParsedDocument;
 
-#[derive(Debug, Clone)]
 enum HtmlSegment {
-    TagOrRaw(String),
-    Text(usize),
+    Raw(std::ops::Range<usize>),
+    Text(std::ops::Range<usize>, usize),
 }
 
-/// 解析 HTML 内容，提取正文文本并返回重构闭包。
-pub fn parse_html(content: &str) -> ParsedDocument {
-    if content.trim().is_empty() {
-        return (Vec::new(), Box::new(|_| String::new()));
-    }
-
-    let mut segments = Vec::new();
-    let mut chunks = Vec::new();
-    let mut chars = content.char_indices().peekable();
-    let mut last_idx = 0;
-
-    let mut in_script = false;
-    let mut in_style = false;
-
-    while let Some(&(idx, ch)) = chars.peek() {
-        if ch == '<' {
-            // 先将标签前的文本收集（若在普通正文区）
-            if idx > last_idx {
-                let text_slice = &content[last_idx..idx];
-                if in_script || in_style || text_slice.trim().is_empty() {
-                    segments.push(HtmlSegment::TagOrRaw(text_slice.to_string()));
+fn decode_entities(text: &str) -> String {
+    let mut parts = text.split('&');
+    let mut decoded = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let entity = part.split_once(';').and_then(|(name, rest)| {
+            let numbers =
+                if let Some(hex) = name.strip_prefix("#x").or_else(|| name.strip_prefix("#X")) {
+                    (u32::from_str_radix(hex, 16).ok()?, 0)
+                } else if let Some(decimal) = name.strip_prefix('#') {
+                    (decimal.parse().ok()?, 0)
                 } else {
-                    let chunk_idx = chunks.len();
-                    chunks.push(text_slice.to_string());
-                    segments.push(HtmlSegment::Text(chunk_idx));
-                }
-            }
+                    *markup5ever::data::NAMED_ENTITIES.get(&part[..=name.len()])?
+                };
+            Some((
+                char::from_u32(numbers.0)?,
+                char::from_u32(numbers.1).filter(|&c| c != '\0'),
+                rest,
+            ))
+        });
+        if let Some((first, second, rest)) = entity {
+            decoded.push(first);
+            decoded.extend(second);
+            decoded.push_str(rest);
+        } else {
+            decoded.push('&');
+            decoded.push_str(part);
+        }
+    }
+    decoded
+}
 
-            // 扫描完整的 HTML 标签或注释
-            let tag_start = idx;
-            chars.next(); // 消费 '<'
+/// 只提取正文，并保留原始标签、属性、注释和原始文本元素。
+pub fn parse_html(content: &str) -> ParsedDocument {
+    let content = content.to_owned();
+    let mut chunks = Vec::new();
+    let mut segments = Vec::new();
+    let mut cursor = 0;
+    let mut text_start = 0;
+    let mut raw_tag = None;
 
-            // 判断是否是注释 <!-- ... -->
-            if content[tag_start..].starts_with("<!--") {
-                let comment_end = content[tag_start..]
-                    .find("-->")
-                    .map(|pos| tag_start + pos + 3)
-                    .unwrap_or(content.len());
-
-                while let Some(&(i, _)) = chars.peek() {
-                    if i < comment_end {
-                        chars.next();
-                    } else {
-                        break;
-                    }
-                }
-                segments.push(HtmlSegment::TagOrRaw(
-                    content[tag_start..comment_end].to_string(),
-                ));
-                last_idx = comment_end;
+    let mut push_text = |text: &str, range: std::ops::Range<usize>, raw: bool| {
+        if raw || text.trim().is_empty() {
+            segments.push(HtmlSegment::Raw(range));
+        } else {
+            segments.push(HtmlSegment::Text(range, chunks.len()));
+            chunks.push(decode_entities(text));
+        }
+    };
+    while let Some(relative) = content[cursor..].find('<') {
+        let start = cursor + relative;
+        cursor = start + 1;
+        let tail = &content[cursor..];
+        let name_start = tail.strip_prefix('/').unwrap_or(tail);
+        let name_end = name_start
+            .find(|c: char| c.is_ascii_whitespace() || c == '/' || c == '>')
+            .unwrap_or(name_start.len());
+        let name = &name_start[..name_end];
+        if let Some(raw) = raw_tag {
+            if !tail.starts_with('/') || !name.eq_ignore_ascii_case(raw) {
                 continue;
             }
-
-            let mut tag_end = tag_start + 1;
-            for (i, c) in chars.by_ref() {
-                if c == '>' {
-                    tag_end = i + 1;
-                    break;
-                }
-            }
-
-            let tag_str = &content[tag_start..tag_end];
-            let lower_tag = tag_str.to_lowercase();
-
-            // 检查进入或退出 script/style
-            if lower_tag.starts_with("<script") {
-                in_script = true;
-            } else if lower_tag.starts_with("</script") {
-                in_script = false;
-            } else if lower_tag.starts_with("<style") {
-                in_style = true;
-            } else if lower_tag.starts_with("</style") {
-                in_style = false;
-            }
-
-            segments.push(HtmlSegment::TagOrRaw(tag_str.to_string()));
-            last_idx = tag_end;
-        } else {
-            chars.next();
+        } else if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && !tail.starts_with(['!', '?'])
+        {
+            continue;
         }
+
+        let end = if let Some(comment) = tail.strip_prefix("!--") {
+            comment
+                .find("-->")
+                .map_or(content.len(), |end| cursor + 3 + end + 3)
+        } else {
+            let mut quote = None;
+            tail.bytes()
+                .position(|byte| match (quote, byte) {
+                    (Some(open), close) if open == close => {
+                        quote = None;
+                        false
+                    }
+                    (None, b'\'' | b'"') => {
+                        quote = Some(byte);
+                        false
+                    }
+                    (None, b'>') => true,
+                    _ => false,
+                })
+                .map_or(content.len(), |end| cursor + end + 1)
+        };
+        if start > text_start {
+            push_text(
+                &content[text_start..start],
+                text_start..start,
+                raw_tag.is_some(),
+            );
+        }
+        // 由同一闭包记录原始区间，保持标记与正文的顺序。
+        push_text(&content[start..end], start..end, true);
+        raw_tag = if tail.starts_with('/') {
+            None
+        } else {
+            [
+                "script",
+                "style",
+                "textarea",
+                "xmp",
+                "iframe",
+                "noembed",
+                "noframes",
+                "plaintext",
+            ]
+            .into_iter()
+            .find(|tag| name.eq_ignore_ascii_case(tag))
+        };
+        cursor = end;
+        text_start = end;
+    }
+    if text_start < content.len() {
+        push_text(
+            &content[text_start..],
+            text_start..content.len(),
+            raw_tag.is_some(),
+        );
     }
 
-    if last_idx < content.len() {
-        let tail = &content[last_idx..];
-        if in_script || in_style || tail.trim().is_empty() {
-            segments.push(HtmlSegment::TagOrRaw(tail.to_string()));
-        } else {
-            let chunk_idx = chunks.len();
-            chunks.push(tail.to_string());
-            segments.push(HtmlSegment::Text(chunk_idx));
-        }
-    }
-
-    let content_len = content.len();
     let reconstructor = Box::new(move |translated: Vec<String>| {
-        let mut out = String::with_capacity(content_len);
-        for seg in segments {
-            match seg {
-                HtmlSegment::TagOrRaw(raw) => out.push_str(&raw),
-                HtmlSegment::Text(idx) => {
-                    if let Some(t) = translated.get(idx) {
-                        out.push_str(t);
+        let mut out = String::with_capacity(content.len());
+        for segment in &segments {
+            match segment {
+                HtmlSegment::Raw(range) => out.push_str(&content[range.clone()]),
+                HtmlSegment::Text(range, idx) => {
+                    let original = &content[range.clone()];
+                    match translated.get(*idx) {
+                        Some(text) if *text != decode_entities(original) => {
+                            for ch in text.chars() {
+                                match ch {
+                                    '&' => out.push_str("&amp;"),
+                                    '<' => out.push_str("&lt;"),
+                                    '>' => out.push_str("&gt;"),
+                                    _ => out.push(ch),
+                                }
+                            }
+                        }
+                        _ => out.push_str(original),
                     }
                 }
             }
         }
         out
     });
-
     (chunks, reconstructor)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_quoted_attributes_and_escapes_translated_text() {
+        let source = r#"<p title="a > b">Fish &amp; chips</p><script>if (a < b) x++;</script>"#;
+        let (chunks, reconstruct) = parse_html(source);
+        assert_eq!(chunks, ["Fish & chips"]);
+        assert_eq!(reconstruct(chunks), source);
+        let (_, reconstruct) = parse_html(source);
+        assert_eq!(
+            reconstruct(vec!["鱼 & <薯条>".into()]),
+            r#"<p title="a > b">鱼 &amp; &lt;薯条&gt;</p><script>if (a < b) x++;</script>"#,
+        );
+    }
 
     #[test]
     fn test_parse_html_preserves_tags_and_scripts() {

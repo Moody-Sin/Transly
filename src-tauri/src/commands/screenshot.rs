@@ -389,7 +389,12 @@ pub async fn translate_screenshot_blocks(
         })
         .collect();
 
-    let (cache_enabled, _gen) = deps_arc.cache_controller.snapshot();
+    let (cache_enabled, generation) = deps_arc.cache_controller.snapshot();
+    let cache_writer = crate::cache_controller::batch_cache_writer(
+        deps_arc.cache_controller.clone(),
+        deps_arc.cache.clone(),
+        generation,
+    );
     let glossary = deps_arc.glossary.read().await.clone();
 
     let outcome = transly_core::translate_batch_with_cache(
@@ -398,6 +403,7 @@ pub async fn translate_screenshot_blocks(
             cache: &deps_arc.cache,
             glossary: &glossary,
             cache_enabled,
+            cache_writer: Some(&cache_writer),
         },
         &requests,
     )

@@ -271,7 +271,7 @@ pub async fn translate_stream(
     // （`useTaskRunner` 里是 `useRef(0)`），而主窗口与划词浮窗是两个独立窗口。
     // 早期实现用全局 `HashMap<u32, _>`，浮窗发起取消时会直接杀掉主窗口
     // 正在运行的同名任务，表现为毫无线索的「内部错误」。
-    let registry_key = (window.label().to_string(), task_id);
+    let registry_key = ("translation", window.label().to_string(), task_id);
 
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     if let Ok(mut map) = deps.stream_registry.0.lock() {
@@ -342,12 +342,12 @@ pub async fn translate_stream(
 }
 
 /// 流式任务的注册键：`(窗口标签, 窗口内序号)`。
-type StreamTaskKey = (String, u32);
+type StreamTaskKey = (&'static str, String, u32);
 type StreamTaskSender = tokio::sync::oneshot::Sender<()>;
 
 /// 全局并发流式翻译任务取消注册表。
 ///
-/// 键为 `(窗口标签, task_id)`：前端每个窗口的 `task_id` 都是各自从 0 开始的
+/// 键为 `(任务类型, 窗口标签, task_id)`：前端每个窗口的 `task_id` 都是各自从 0 开始的
 /// 局部计数，不带窗口维度会让一个窗口的取消请求误杀另一个窗口的任务。
 /// `tauri::Window` 属注入参数，不会出现在 specta 生成的前端签名中。
 #[derive(Clone, Default)]
@@ -363,7 +363,7 @@ pub async fn cancel_stream_task(
     registry: tauri::State<'_, Arc<StreamTaskRegistry>>,
 ) -> Result<(), String> {
     if let Ok(mut map) = registry.0.lock() {
-        if let Some(tx) = map.remove(&(window.label().to_string(), task_id)) {
+        if let Some(tx) = map.remove(&("translation", window.label().to_string(), task_id)) {
             let _ = tx.send(());
         }
     }

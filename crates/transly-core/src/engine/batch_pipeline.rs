@@ -13,6 +13,10 @@
 use crate::engine::{TranslateEngine, MAX_ITEM_CHARS};
 use crate::{Glossary, Result, TranslationCache, TranslationRequest, TranslationResponse};
 
+pub type BatchCacheRows = Vec<(String, String, String, String, String)>;
+pub type BatchCacheWrite = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+pub type BatchCacheWriter<'a> = dyn Fn(BatchCacheRows) -> BatchCacheWrite + Send + Sync + 'a;
+
 /// 批量翻译流水线的依赖。
 ///
 /// 生命周期刻意用引用：调用方持有 `Arc`，本结构只在一次调用内存活。
@@ -22,6 +26,7 @@ pub struct BatchPipelineDeps<'a> {
     pub glossary: &'a Glossary,
     /// 用户是否启用缓存。关闭时既不查也不写。
     pub cache_enabled: bool,
+    pub cache_writer: Option<&'a BatchCacheWriter<'a>>,
 }
 
 /// 批量翻译结果（与请求等长）。
@@ -62,6 +67,7 @@ pub async fn translate_batch_with_cache(
         cache,
         glossary,
         cache_enabled,
+        cache_writer,
     } = deps;
 
     // ── 1. 源端术语库预替换 ────────────────────────────────────────────
@@ -139,7 +145,7 @@ pub async fn translate_batch_with_cache(
                     // ── 4. 写缓存（仅成功项，且存的是未经译文端替换的文本）
                     if cache_enabled {
                         cache_entries.push((
-                            *text,
+                            (*text).to_owned(),
                             resp.text.clone(),
                             req.source_lang.clone(),
                             req.target_lang.clone(),
@@ -154,10 +160,21 @@ pub async fn translate_batch_with_cache(
 
         // 单次原子事务批量写入缓存，消除循环频繁加锁与多次磁盘 fsync
         if cache_enabled && !cache_entries.is_empty() {
-            let rows = cache_entries.iter().map(|(txt, trans, s, t, eng)| {
-                (*txt, trans.as_str(), s.as_str(), t.as_str(), eng.as_str())
-            });
-            let _ = cache.set_batch(rows);
+            if let Some(write) = cache_writer {
+                write(cache_entries).await;
+            } else {
+                let _ = cache.set_batch(cache_entries.iter().map(
+                    |(text, translation, source, target, engine)| {
+                        (
+                            text.as_str(),
+                            translation.as_str(),
+                            source.as_str(),
+                            target.as_str(),
+                            engine.as_str(),
+                        )
+                    },
+                ));
+            }
         }
     }
 
@@ -250,6 +267,7 @@ mod tests {
             cache,
             glossary,
             cache_enabled,
+            cache_writer: None,
         }
     }
 

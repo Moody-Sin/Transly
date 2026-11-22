@@ -102,3 +102,68 @@ where
         }
     }
 }
+
+/// 为文档和截图的核心流水线提供带版本校验的异步批量写入。
+pub fn batch_cache_writer(
+    controller: Arc<CacheController>,
+    cache: Arc<TranslationCache>,
+    generation: u64,
+) -> impl Fn(transly_core::engine::BatchCacheRows) -> transly_core::engine::BatchCacheWrite {
+    move |rows| {
+        let controller = controller.clone();
+        let cache = cache.clone();
+        Box::pin(write_cache_offloaded(controller, generation, move || {
+            cache.set_batch(
+                rows.iter()
+                    .map(|(text, translation, source, target, engine)| {
+                        (
+                            text.as_str(),
+                            translation.as_str(),
+                            source.as_str(),
+                            target.as_str(),
+                            engine.as_str(),
+                        )
+                    }),
+            )
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn batch_writer_cannot_repopulate_cleared_or_disabled_cache() {
+        let cache = Arc::new(TranslationCache::in_memory().unwrap());
+        let controller = Arc::new(CacheController::new(true));
+        let rows = || {
+            vec![(
+                "hello".into(),
+                "你好".into(),
+                "en".into(),
+                "zh-CN".into(),
+                "test".into(),
+            )]
+        };
+        let key = TranslationCache::generate_key("hello", "en", "zh-CN", "test");
+        let stale_writer =
+            batch_cache_writer(controller.clone(), cache.clone(), controller.snapshot().1);
+        stale_writer(rows()).await;
+        assert_eq!(
+            cache.get_by_keys(std::slice::from_ref(&key)).unwrap().len(),
+            1
+        );
+        controller.clear_only(&cache).unwrap();
+        stale_writer(rows()).await;
+        assert!(cache
+            .get_by_keys(std::slice::from_ref(&key))
+            .unwrap()
+            .is_empty());
+        let stale_writer =
+            batch_cache_writer(controller.clone(), cache.clone(), controller.snapshot().1);
+        controller.disable_and_clear(&cache).unwrap();
+        stale_writer(rows()).await;
+        assert!(cache.get_by_keys(&[key]).unwrap().is_empty());
+    }
+}

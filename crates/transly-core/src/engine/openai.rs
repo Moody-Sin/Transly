@@ -164,7 +164,13 @@ impl From<serde_json::Error> for AggregateFailure {
 
 impl OpenAIEngine {
     fn refresh_engine_id(&mut self) {
-        self.engine_id = format!("{}:{}", self.prefix_id, self.style.as_str());
+        self.engine_id = Self::scoped_engine_id(&self.prefix_id, self.style, &self.base_url);
+    }
+
+    fn scoped_engine_id(prefix: &str, style: TranslationStyle, endpoint: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let endpoint_hash = Sha256::digest(endpoint.as_bytes());
+        format!("{prefix}:{}:{endpoint_hash:x}", style.as_str())
     }
 
     pub fn is_local_endpoint(url: &str) -> bool {
@@ -218,7 +224,7 @@ impl OpenAIEngine {
         let model = model.unwrap_or_else(|| "gpt-4o-mini".to_string());
         let prefix_id = format!("openai:{model}");
         let style = TranslationStyle::General;
-        let engine_id = format!("{prefix_id}:{}", style.as_str());
+        let engine_id = Self::scoped_engine_id(&prefix_id, style, &base);
 
         Self {
             client: super::build_timed_client_with_proxy(
@@ -759,6 +765,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cache_identity_includes_normalized_endpoint() {
+        let engine = |url: &str| OpenAIEngine::new("", Some(url.into()), None);
+        let first = engine("https://first.example/v1");
+        assert_eq!(
+            first.id(),
+            engine("https://first.example/v1/chat/completions/").id()
+        );
+        assert_ne!(first.id(), engine("https://second.example/v1").id());
+    }
+
+    #[test]
     fn test_normalize_base_url_strips_chat_completions() {
         assert_eq!(
             OpenAIEngine::normalize_base_url("https://api.openai.com/v1"),
@@ -781,7 +798,7 @@ mod tests {
     #[test]
     fn test_openai_engine_initialization() {
         let engine = OpenAIEngine::new("test-key", None, None);
-        assert_eq!(engine.id(), "openai:gpt-4o-mini:general");
+        assert!(engine.id().starts_with("openai:gpt-4o-mini:general:"));
         assert_eq!(engine.base_url, "https://api.openai.com/v1");
         assert_eq!(engine.model, "gpt-4o-mini");
         assert!(engine.capabilities().supports_streaming);
@@ -793,22 +810,22 @@ mod tests {
         let ds = OpenAIEngine::deepseek("ds-key");
         assert_eq!(ds.base_url, "https://api.deepseek.com");
         assert_eq!(ds.model, "deepseek-chat");
-        assert_eq!(ds.id(), "deepseek:deepseek-chat:general");
+        assert!(ds.id().starts_with("deepseek:deepseek-chat:general:"));
     }
 
     #[test]
     fn test_style_changes_engine_id_for_cache_isolation() {
         let engine = OpenAIEngine::new("key", None, None);
-        assert_eq!(engine.id(), "openai:gpt-4o-mini:general");
+        assert!(engine.id().starts_with("openai:gpt-4o-mini:general:"));
 
         let academic = engine.with_style(TranslationStyle::Academic);
-        assert_eq!(academic.id(), "openai:gpt-4o-mini:academic");
+        assert!(academic.id().starts_with("openai:gpt-4o-mini:academic:"));
 
         let literary = academic.with_style(TranslationStyle::Literary);
-        assert_eq!(literary.id(), "openai:gpt-4o-mini:literary");
+        assert!(literary.id().starts_with("openai:gpt-4o-mini:literary:"));
 
         let business = literary.with_style(TranslationStyle::Business);
-        assert_eq!(business.id(), "openai:gpt-4o-mini:business");
+        assert!(business.id().starts_with("openai:gpt-4o-mini:business:"));
 
         // 验证配合 TranslationCache 时不同风格产生不同的缓存键并隔离命中
         let cache = crate::TranslationCache::in_memory().unwrap();

@@ -579,6 +579,7 @@ impl TranslateEngine for OpenAIEngine {
         let mut full_text = String::new();
         let mut reasoning_text = String::new();
         let mut byte_buffer = Vec::new();
+        let mut saw_done = false;
 
         'stream_loop: while let Some(item) = stream.next().await {
             let bytes = item?;
@@ -606,25 +607,34 @@ impl TranslateEngine for OpenAIEngine {
                 // 安全 UTF-8 解析：由于单行以 \n 严格切分，完整的 SSE 文本行必定自包含 UTF-8 字符边界
                 let line = match std::str::from_utf8(line_trimmed) {
                     Ok(s) => s.trim(),
-                    Err(_) => continue,
+                    Err(_) => {
+                        return Err(Error::Engine {
+                            engine: self.id().to_string(),
+                            message: "SSE 流包含无效 UTF-8 数据".to_string(),
+                        })
+                    }
                 };
 
                 if let Some(data) = line.strip_prefix("data:") {
                     let data = data.trim();
                     if data == "[DONE]" {
+                        saw_done = true;
                         break 'stream_loop;
                     }
-                    if let Ok(parsed) = serde_json::from_str::<StreamChatCompletionResponse>(data) {
-                        for choice in parsed.choices {
-                            if let Some(content) = choice.delta.content {
-                                if !content.is_empty() {
-                                    on_chunk(&content);
-                                    full_text.push_str(&content);
-                                }
-                            } else if let Some(reasoning) = choice.delta.reasoning_content {
-                                if !reasoning.is_empty() {
-                                    reasoning_text.push_str(&reasoning);
-                                }
+                    let parsed: StreamChatCompletionResponse =
+                        serde_json::from_str(data).map_err(|_| Error::Engine {
+                            engine: self.id().to_string(),
+                            message: format!("SSE 数据帧格式错误，无法解析: {data}"),
+                        })?;
+                    for choice in parsed.choices {
+                        if let Some(content) = choice.delta.content {
+                            if !content.is_empty() {
+                                on_chunk(&content);
+                                full_text.push_str(&content);
+                            }
+                        } else if let Some(reasoning) = choice.delta.reasoning_content {
+                            if !reasoning.is_empty() {
+                                reasoning_text.push_str(&reasoning);
                             }
                         }
                     }
@@ -638,7 +648,7 @@ impl TranslateEngine for OpenAIEngine {
         }
 
         // 处理流结束时若存在未带末尾换行的最后一行残余数据帧
-        if !byte_buffer.is_empty() {
+        if !byte_buffer.is_empty() && !saw_done {
             let line_trimmed = if byte_buffer.ends_with(b"\r") {
                 &byte_buffer[..byte_buffer.len() - 1]
             } else {
@@ -649,26 +659,37 @@ impl TranslateEngine for OpenAIEngine {
                 if let Some(data) = line.strip_prefix("data:") {
                     let data = data.trim();
                     if data != "[DONE]" {
-                        if let Ok(parsed) =
-                            serde_json::from_str::<StreamChatCompletionResponse>(data)
-                        {
-                            for choice in parsed.choices {
-                                if let Some(content) = choice.delta.content {
-                                    if !content.is_empty() {
-                                        on_chunk(&content);
-                                        full_text.push_str(&content);
-                                    }
-                                } else if let Some(reasoning) = choice.delta.reasoning_content {
-                                    if !reasoning.is_empty() {
-                                        reasoning_text.push_str(&reasoning);
-                                    }
+                        let parsed: StreamChatCompletionResponse = serde_json::from_str(data)
+                            .map_err(|_| Error::Engine {
+                                engine: self.id().to_string(),
+                                message: format!("SSE 数据帧格式错误，无法解析: {data}"),
+                            })?;
+                        for choice in parsed.choices {
+                            if let Some(content) = choice.delta.content {
+                                if !content.is_empty() {
+                                    on_chunk(&content);
+                                    full_text.push_str(&content);
+                                }
+                            } else if let Some(reasoning) = choice.delta.reasoning_content {
+                                if !reasoning.is_empty() {
+                                    reasoning_text.push_str(&reasoning);
                                 }
                             }
                         }
+                    } else {
+                        saw_done = true;
                     }
                 }
             }
             byte_buffer.clear();
+        }
+
+        // 流必须以 [DONE] 正常结束，否则视为截断：不能把半截译文当成功结果缓存
+        if !saw_done {
+            return Err(Error::Engine {
+                engine: self.id().to_string(),
+                message: "SSE 流提前截断，未收到结束标记 [DONE]".to_string(),
+            });
         }
 
         if full_text.trim().is_empty() {
@@ -992,6 +1013,76 @@ mod tests {
             total <= 2,
             "429 致命错误下不得降级为逐项翻译（旧实现会放大到 21 次），实际请求 {total} 次"
         );
+    }
+
+    #[tokio::test]
+    async fn test_stream_rejects_truncated_sse_without_done_marker() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut req = [0u8; 2048];
+            let _ = sock.read(&mut req).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let engine = OpenAIEngine::new(
+            "",
+            Some(format!("http://127.0.0.1:{}", addr.port())),
+            Some("stub".into()),
+        );
+        let req = TranslationRequest {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+        };
+        let err = engine
+            .translate_stream(&req, Box::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("结束") || err.to_string().contains("截断"));
+    }
+
+    #[tokio::test]
+    async fn test_stream_rejects_malformed_sse_event() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut req = [0u8; 2048];
+            let _ = sock.read(&mut req).await;
+            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {broken}\n\ndata: [DONE]\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(), body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        let engine = OpenAIEngine::new(
+            "",
+            Some(format!("http://127.0.0.1:{}", addr.port())),
+            Some("stub".into()),
+        );
+        let req = TranslationRequest {
+            text: "hello".into(),
+            source_lang: "en".into(),
+            target_lang: "zh-CN".into(),
+        };
+        let err = engine
+            .translate_stream(&req, Box::new(|_| {}))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("SSE") || err.to_string().contains("格式"));
     }
 
     #[tokio::test]

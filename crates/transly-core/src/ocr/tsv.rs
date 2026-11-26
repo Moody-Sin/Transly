@@ -175,6 +175,10 @@ pub fn tesseract_lang_arg(target_lang: &str) -> &'static str {
     if clean.starts_with("ko") {
         return "kor+eng";
     }
+    // 繁体中文必须用繁体语言包，否则繁体截图会大量乱码/漏识
+    if clean.starts_with("zh-tw") || clean.starts_with("zh-hant") {
+        return "chi_tra+eng";
+    }
     "chi_sim+eng"
 }
 
@@ -328,9 +332,15 @@ mod tests {
     }
 
     #[test]
+    fn test_tesseract_lang_arg_selects_traditional_chinese_pack() {
+        assert_eq!(tesseract_lang_arg("zh-TW"), "chi_tra+eng");
+        assert_eq!(tesseract_lang_arg("  zh-Hant  "), "chi_tra+eng");
+    }
+
+    #[test]
     fn test_tesseract_lang_arg_mappings() {
         assert_eq!(tesseract_lang_arg("zh-CN"), "chi_sim+eng");
-        assert_eq!(tesseract_lang_arg("zh-Hant"), "chi_sim+eng");
+        assert_eq!(tesseract_lang_arg("zh-Hant"), "chi_tra+eng");
         assert_eq!(tesseract_lang_arg("en"), "chi_sim+eng");
         assert_eq!(tesseract_lang_arg("en-US"), "chi_sim+eng");
         assert_eq!(tesseract_lang_arg("ja"), "jpn+eng");

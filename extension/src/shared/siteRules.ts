@@ -8,6 +8,13 @@ export interface SiteRuleConfig {
 
 export type RawSiteRule = 'auto' | SiteRuleConfig | undefined | null
 
+export const TRANSLATION_MODES = ['replace', 'bilingual'] as const
+export type TranslationMode = (typeof TRANSLATION_MODES)[number]
+
+export function normalizeTranslationMode(raw: unknown): TranslationMode {
+  return raw === 'bilingual' ? 'bilingual' : 'replace'
+}
+
 /**
  * 规范化站点规则，无缝向后兼容历史的 'auto' 字符串标记。
  */

@@ -60,6 +60,10 @@ pub fn validate_engine_id(engine: &str) -> bool {
 /// IPC 与本地 HTTP 服务共用此函数："不支持该语言"只允许有一个判定来源，
 /// 两处各写一份必然漂移。调用方自行把失败映射为本层的错误形态。
 pub fn validate_language_pair(source_lang: &str, target_lang: &str) -> crate::Result<()> {
+    // 输入可能带前后空白（手输、配置残留），先规范化再判定，
+    // 否则 `" zh-CN "` 会通过校验却把空白原样发往引擎。
+    let source_lang = source_lang.trim();
+    let target_lang = target_lang.trim();
     if !source_lang.is_empty() && !validate_language_code(source_lang) {
         return Err(crate::Error::Input("无效或不受支持的源语言代码".into()));
     }
@@ -120,6 +124,12 @@ mod tests {
             "very_long_invalid_language_code_injection"
         ));
         assert!(!validate_language_code("zh<script>"));
+    }
+
+    #[test]
+    fn test_language_pair_trims_before_rejecting_auto_target() {
+        assert!(validate_language_pair("  auto  ", "  zh-CN  ").is_ok());
+        assert!(validate_language_pair("  en  ", "  auto  ").is_err());
     }
 
     #[test]

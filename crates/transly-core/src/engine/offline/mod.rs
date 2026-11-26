@@ -108,8 +108,12 @@ impl TranslateEngine for OfflineEngine {
         } else if target_clean.starts_with("en") {
             translate_zh_to_en(&req.text)
         } else {
-            // 其余语种先走英汉双向转换或原样保留
-            req.text.clone()
+            // 离线词库只覆盖中英互译。其余语种不能返回原文冒充成功，
+            // 否则译文缓存会把原文污染成「已翻译」结果。
+            return Err(crate::Error::Input(format!(
+                "离线引擎不支持目标语言 {}（仅支持中英互译）",
+                req.target_lang
+            )));
         };
 
         Ok(TranslationResponse {
@@ -157,6 +161,18 @@ mod tests {
         assert!(res.text.contains("你好"));
         assert!(res.text.contains("人工智能"));
         assert!(res.text.contains("开源"));
+    }
+
+    #[tokio::test]
+    async fn test_offline_engine_rejects_unsupported_target_language() {
+        let engine = OfflineEngine::new();
+        let req = TranslationRequest {
+            text: "Hello".into(),
+            source_lang: "en".into(),
+            target_lang: "ja".into(),
+        };
+        let err = engine.translate(&req).await.unwrap_err();
+        assert!(matches!(err, crate::Error::Input(message) if message.contains("不支持")));
     }
 
     #[tokio::test]

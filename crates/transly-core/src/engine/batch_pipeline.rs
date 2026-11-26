@@ -101,7 +101,17 @@ pub async fn translate_batch_with_cache(
             })
             .collect();
 
-        let hits = cache.get_by_keys(&keys).unwrap_or_default();
+        // 缓存读失败不应静默当成 cache miss：记录告警以便定位 SQLite 锁/磁盘问题，
+        // 否则会表现为「缓存看似开启但不生效」，并重复消耗外部 API 配额。
+        let hits = match cache.get_by_keys(&keys) {
+            Ok(hits) => hits,
+            Err(err) => {
+                eprintln!(
+                    "[transly] 批量缓存读取失败，按未命中继续（可能重复消耗 API 配额）: {err}"
+                );
+                std::collections::HashMap::new()
+            }
+        };
         for (idx, key) in keys.iter().enumerate() {
             if results[idx].is_some() {
                 continue; // 已因超长失败
@@ -163,7 +173,7 @@ pub async fn translate_batch_with_cache(
             if let Some(write) = cache_writer {
                 write(cache_entries).await;
             } else {
-                let _ = cache.set_batch(cache_entries.iter().map(
+                if let Err(err) = cache.set_batch(cache_entries.iter().map(
                     |(text, translation, source, target, engine)| {
                         (
                             text.as_str(),
@@ -173,7 +183,9 @@ pub async fn translate_batch_with_cache(
                             engine.as_str(),
                         )
                     },
-                ));
+                )) {
+                    eprintln!("[transly] 批量缓存写入失败（本次译文未落盘）: {err}");
+                }
             }
         }
     }

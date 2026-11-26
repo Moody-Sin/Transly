@@ -10,6 +10,16 @@ const EXTENSION_DIST = path.resolve('extension/dist')
 const USER_DATA_DIR = path.resolve('target/playwright-live-user-data')
 const TEST_TOKEN = '{{SECRET_live_test_token_8899}}'
 
+async function appendGithubSummary(markdown) {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY
+  if (!summaryPath) return
+  try {
+    await fs.promises.appendFile(summaryPath, `${markdown}\n`, 'utf8')
+  } catch (error) {
+    console.warn(`[Live-E2E] 写入 GitHub Step Summary 失败: ${error.message}`)
+  }
+}
+
 async function checkGoogleConnectivity() {
   return new Promise((resolve) => {
     const req = http.get(
@@ -159,7 +169,18 @@ async function runLiveE2E() {
 
   const hasNet = await checkGoogleConnectivity()
   if (!hasNet) {
-    console.warn('[Live-E2E] ⚠️ 当前主机无法连通 Google 翻译服务，跳过外部网络翻译用例。')
+    const message = '[Live-E2E] 当前主机无法连通 Google 翻译服务，跳过外部网络翻译用例。'
+    console.warn(`::warning::${message}`)
+    await appendGithubSummary(
+      [
+        '## Live E2E',
+        '',
+        '> ⚠️ **SKIPPED**',
+        '',
+        `- ${message}`,
+        '- 本地鉴权、真实引擎与浏览器扩展链路均未执行。',
+      ].join('\n'),
+    )
     return
   }
   console.log('✔ 当前实机网络连通正常，支持真实 Google 翻译 API 跨公网交互')
@@ -360,6 +381,15 @@ async function runLiveE2E() {
     console.log('\n====================================================')
     console.log('🎉 Transly 全链路实机真实网络端到端验证 100% 通过！')
     console.log('====================================================\n')
+    await appendGithubSummary(
+      [
+        '## Live E2E',
+        '',
+        '> ✅ **PASSED**',
+        '',
+        '- 真实 Google 翻译网络、Rust 服务鉴权与浏览器扩展链路全部通过。',
+      ].join('\n'),
+    )
   } finally {
     if (context) await context.close()
     if (mockPageServer) mockPageServer.close()
@@ -370,7 +400,16 @@ async function runLiveE2E() {
   }
 }
 
-runLiveE2E().catch((err) => {
+runLiveE2E().catch(async (err) => {
   console.error('[Live-E2E] 执行失败:', err)
+  await appendGithubSummary(
+    [
+      '## Live E2E',
+      '',
+      '> ❌ **FAILED**',
+      '',
+      `- 错误：${String(err?.message ?? err).replaceAll('\n', ' ')}`,
+    ].join('\n'),
+  )
   process.exit(1)
 })

@@ -10,6 +10,8 @@ use transly_core::Error;
 
 use super::{StreamTaskRegistry, TranslateErrorDto, TranslationDependencies};
 
+pub const MAX_DOCUMENT_CONTENT_CHARS: usize = 1_000_000;
+
 /// 文档翻译执行结果 DTO
 #[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct DocumentTranslateOutcomeDto {
@@ -42,6 +44,11 @@ pub async fn translate_document(
     window: tauri::Window,
     deps: tauri::State<'_, Arc<TranslationDependencies>>,
 ) -> Result<DocumentTranslateOutcomeDto, TranslateErrorDto> {
+    if content.chars().count() > MAX_DOCUMENT_CONTENT_CHARS {
+        return Err(TranslateErrorDto::from_error(&Error::Input(
+            "文档内容超过长度上限".to_string(),
+        )));
+    }
     let sl = source_lang.unwrap_or_else(|| "auto".to_string());
 
     transly_core::validate_language_pair(&sl, &target_lang)

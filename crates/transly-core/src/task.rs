@@ -16,7 +16,11 @@ pub struct TaskError {
 /// Input（文本非法）、Auth（缺密钥）重试必然同样失败。
 pub fn classify_error(err: &Error) -> TaskError {
     let kind = err.kind();
-    let retryable = matches!(kind, ErrorKind::Network | ErrorKind::Engine);
+    let retryable = match kind {
+        ErrorKind::Network => true,
+        ErrorKind::Engine => engine_error_retryable(&err.to_string()),
+        _ => false,
+    };
     TaskError {
         kind,
         message: err.to_string(),
@@ -24,10 +28,40 @@ pub fn classify_error(err: &Error) -> TaskError {
     }
 }
 
+/// 判定引擎 HTTP 错误是否可重试。
+///
+/// 只有 429（限流）与 5xx（服务端瞬时故障）重试才可能得到不同结果；
+/// 400/401/403/404/413 等是请求本身的问题，重试必然同样失败。
+/// 未识别出状态码时保守按可重试处理（网络瞬时故障不会带状态码）。
+fn engine_error_retryable(message: &str) -> bool {
+    match crate::error::extract_http_status(message) {
+        Some(status) => status == 429 || (500..=599).contains(&status),
+        None => true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Error;
+
+    #[test]
+    fn test_engine_status_controls_retryability() {
+        for status in [429, 500, 502, 503, 504] {
+            let error = Error::Engine {
+                engine: "deepl".into(),
+                message: format!("上游返回 HTTP {status}"),
+            };
+            assert!(classify_error(&error).retryable, "{status} 应可重试");
+        }
+        for status in [400, 401, 403, 404, 413] {
+            let error = Error::Engine {
+                engine: "deepl".into(),
+                message: format!("上游返回 HTTP {status}"),
+            };
+            assert!(!classify_error(&error).retryable, "{status} 不应重试");
+        }
+    }
 
     #[test]
     fn test_classify_error_retryable_matrix() {

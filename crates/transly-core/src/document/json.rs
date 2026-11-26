@@ -79,6 +79,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_parse_json_preserves_object_key_order() {
+        let content = r#"{"z":"last","a":"first","m":"middle"}"#;
+        let (chunks, recon) = parse_json(content);
+        assert_eq!(chunks, vec!["last", "first", "middle"]);
+        let out = recon(chunks.iter().map(|s| format!("{s}!")).collect());
+        let z = out.find("\"z\"").unwrap();
+        let a = out.find("\"a\"").unwrap();
+        let m = out.find("\"m\"").unwrap();
+        assert!(z < a && a < m, "JSON 对象键顺序被重排：{out}");
+    }
+
+    #[test]
     fn test_parse_json_preserves_keys_and_types() {
         let json_str = r#"{
   "app": {

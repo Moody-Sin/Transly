@@ -6,15 +6,25 @@ import { getTranslation, Locale } from './i18n'
 import { useTaskRunner } from './task/useTaskRunner'
 import { canRetry } from './task/taskState'
 import { speakText, stopSpeaking } from './utils/speech'
-import { parseLocalePreference, parseThemePreference, LOCALE_STORAGE_KEY } from './utils/prefs'
+import {
+  parseLocalePreference,
+  parseThemePreference,
+  parseEnginePreference,
+  parseTargetLanguagePreference,
+  LOCALE_STORAGE_KEY,
+} from './utils/prefs'
 
 export default function FloatWindow() {
   const [locale, setLocale] = useState<Locale>(() =>
     parseLocalePreference(localStorage.getItem(LOCALE_STORAGE_KEY)),
   )
   const t = getTranslation(locale)
-  const [targetLang, setTargetLang] = useState('zh-CN')
-  const [engine, setEngine] = useState('google')
+  const [targetLang, setTargetLang] = useState<string>(() =>
+    parseTargetLanguagePreference(localStorage.getItem('transly_main_target_lang')),
+  )
+  const [engine, setEngine] = useState<string>(() =>
+    parseEnginePreference(localStorage.getItem('transly_main_engine')),
+  )
   const [copied, setCopied] = useState(false)
   const [isSpeaking, setIsSpeaking] = useState(false)
   const [copyError, setCopyError] = useState<string | null>(null)

@@ -68,7 +68,7 @@ impl DeepLEngine {
     }
 
     fn normalize_target_lang(lang: &str) -> Option<&'static str> {
-        Some(match lang.to_lowercase().as_str() {
+        Some(match lang.trim().to_lowercase().as_str() {
             "zh" | "zh-cn" | "zh-hans" => "ZH",
             "zh-tw" | "zh-hant" => "ZH-HANT",
             "en" | "en-us" => "EN-US",
@@ -96,6 +96,7 @@ impl DeepLEngine {
     }
 
     fn normalize_source_lang(lang: &str) -> Option<&'static str> {
+        let lang = lang.trim();
         if lang.is_empty() || lang == "auto" {
             None
         } else {
@@ -295,6 +296,12 @@ impl TranslateEngine for DeepLEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_deepl_language_normalization_trims_input() {
+        assert_eq!(DeepLEngine::normalize_target_lang("  zh-CN  "), Some("ZH"));
+        assert_eq!(DeepLEngine::normalize_source_lang("  en-US  "), Some("EN"));
+    }
 
     #[test]
     fn test_deepl_language_normalization() {

@@ -38,6 +38,8 @@ import { speakText, stopSpeaking } from './utils/speech'
 import { useDialogFocus } from './utils/useDialogFocus'
 import {
   LOCALE_STORAGE_KEY,
+  parseEnginePreference,
+  parseTargetLanguagePreference,
   parseLlmStylePreference,
   parseLocalePreference,
   parseThemePreference,
@@ -90,11 +92,11 @@ export default function App() {
   }, [])
 
   const [sourceText, setSourceText] = useState('')
-  const [targetLang, setTargetLang] = useState(
-    () => localStorage.getItem('transly_main_target_lang') || 'zh-CN',
+  const [targetLang, setTargetLang] = useState<string>(() =>
+    parseTargetLanguagePreference(localStorage.getItem('transly_main_target_lang')),
   )
-  const [engine, setEngine] = useState(
-    () => localStorage.getItem('transly_main_engine') || 'google',
+  const [engine, setEngine] = useState<string>(() =>
+    parseEnginePreference(localStorage.getItem('transly_main_engine')),
   )
   const [copied, setCopied] = useState(false)
   const [isSpeaking, setIsSpeaking] = useState(false)

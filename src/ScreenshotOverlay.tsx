@@ -7,7 +7,13 @@ import {
   type ScreenshotSessionDto,
 } from './bindings'
 import { getTranslation, Locale } from './i18n'
-import { parseLocalePreference, parseThemePreference, LOCALE_STORAGE_KEY } from './utils/prefs'
+import {
+  parseLocalePreference,
+  parseThemePreference,
+  parseEnginePreference,
+  parseTargetLanguagePreference,
+  LOCALE_STORAGE_KEY,
+} from './utils/prefs'
 import {
   computeFloatingToolbarPosition,
   fitFontSize,
@@ -78,8 +84,12 @@ export default function ScreenshotOverlay() {
   const dragging = useRef(false)
 
   // 译文与引擎/语言状态
-  const [targetLang, setTargetLang] = useState('zh-CN')
-  const [engine, setEngine] = useState('google')
+  const [targetLang, setTargetLang] = useState<string>(() =>
+    parseTargetLanguagePreference(localStorage.getItem('transly_main_target_lang')),
+  )
+  const [engine, setEngine] = useState<string>(() =>
+    parseEnginePreference(localStorage.getItem('transly_main_engine')),
+  )
   const [results, setResults] = useState<Map<number, ScreenshotBlockResultDto>>(new Map())
   const [translating, setTranslating] = useState(false)
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle')

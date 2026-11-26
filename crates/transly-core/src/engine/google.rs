@@ -41,7 +41,7 @@ impl GoogleWebEngine {
             }
         }
 
-        if translated_full.is_empty() {
+        if translated_full.trim().is_empty() {
             return Err(Error::Engine {
                 engine: engine_id.to_string(),
                 message: "解析响应文本为空".to_string(),
@@ -549,6 +549,15 @@ mod tests {
     fn test_chunk_paragraph_short_text_single_chunk() {
         let chunks = chunk_paragraph("hello 世界");
         assert_eq!(chunks, vec!["hello 世界".to_string()]);
+    }
+
+    #[test]
+    fn test_parse_gtx_response_rejects_whitespace_only_translation() {
+        // 正确的 GTX 嵌套深度：[[["译文","原文",...]], null, "en"]
+        let whitespace: Value = serde_json::json!([[["   ", "source", null, null, 1]], null, "en"]);
+
+        let err = GoogleWebEngine::parse_gtx_response(&whitespace, "google_web").unwrap_err();
+        assert!(err.to_string().contains("解析响应文本为空"));
     }
 
     #[test]

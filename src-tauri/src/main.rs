@@ -139,6 +139,7 @@ fn main() {
 
     // 克隆传递给 setup 内部异步启动
     let server_token = token.clone();
+    let clipboard_token = token.clone();
     let server_cache = cache.clone();
     let server_pool = pool.clone();
     let server_glossary = glossary.clone();
@@ -393,6 +394,7 @@ fn main() {
             let flag = monitor_flag.clone();
             let clip_sel_flag = selection_flag.clone();
             let clip_counter = request_counter.clone();
+            let clip_token = clipboard_token.clone();
             let clip_pending = app
                 .state::<Arc<commands::PendingFloatRequests>>()
                 .inner()
@@ -414,7 +416,15 @@ fn main() {
                         continue;
                     };
                     // 去重 + 最短长度门槛：相同内容或过短内容不重复打扰
-                    if !src_tauri::clipboard_gate::should_emit(&last_clipboard, &curr) {
+                    let token_snapshot = match &clip_token {
+                        Some(token) => token.read().await.clone(),
+                        None => String::new(),
+                    };
+                     if !src_tauri::clipboard_gate::should_emit_excluding(
+                         &last_clipboard,
+                         &curr,
+                         Some(token_snapshot.as_str()),
+                     ) {
                         continue;
                     }
                     let rid = clip_counter.fetch_add(1, Ordering::SeqCst);

@@ -606,7 +606,7 @@ const OBSERVER_MAX_WAIT_MS = 2000
  * 不能直接用 `document.body.contains(node)`：对 Shadow DOM 内部的节点它恒为
  * false，会让增量监听路径永远跳过 shadow 内新增的内容。
  */
-function isNodeAttached(node: Node): boolean {
+export function isNodeAttached(node: Node): boolean {
   if (node.isConnected) return true
   const el = node.nodeType === ELEMENT_NODE ? (node as Element) : node.parentElement
   if (!el) return false
@@ -1110,9 +1110,11 @@ function applyBatchResponse(
       }
     }
   } else if (resData.translations) {
-    // 兼容旧版 translations
-    resData.translations.forEach((translated, idx) => {
-      if (batch[idx]) {
+    // 兼容旧版 translations。旧服务端可能返回少于请求项数的数组，
+    // 缺失项必须逐项记入失败集，否则失败计数会被低估且无法重试。
+    batch.forEach((entry, idx) => {
+      const translated = resData.translations?.[idx]
+      {
         // 只要返回了非空译文即视为成功。
         // 不能再要求 `translated !== 原文`：专有名词、品牌名、代码标识符
         // （Python / Linux / Transly 等）译后本就与原文一致，旧判定会把它们
@@ -1232,7 +1234,7 @@ async function retryFailedTranslations() {
 function cancelTranslation() {
   // 先冻结当前任务中尚未成功应用的节点，再递增代际丢弃迟到响应
   for (const entry of currentTaskEntries) {
-    if (!translatedTextSet.has(entry.node) && document.body.contains(entry.node)) {
+    if (!translatedTextSet.has(entry.node) && isNodeAttached(entry.node)) {
       rememberFailed({ ...entry, errorKind: 'cancelled' })
     }
   }

@@ -65,6 +65,26 @@ pub fn normalize_proxy_url(raw: &str) -> Option<String> {
     }
 }
 
+/// 脱敏代理 URL 中的 userinfo，避免代理账号密码进入日志。
+///
+/// 仅替换 `@` 之前的 userinfo 为固定掩码，其余部分原样保留。
+pub fn redact_proxy_url(raw: &str) -> String {
+    let Some((scheme, rest)) = raw.split_once("://") else {
+        return raw.to_string();
+    };
+    let (authority, path) = match rest.split_once('/') {
+        Some((authority, path)) => (authority, Some(path)),
+        None => (rest, None),
+    };
+    let Some((_, host)) = authority.rsplit_once('@') else {
+        return raw.to_string();
+    };
+    match path {
+        Some(path) => format!("{scheme}://***:***@{host}/{path}"),
+        None => format!("{scheme}://***:***@{host}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +103,14 @@ mod tests {
         assert_eq!(ProxyMode::System.as_str(), "system");
         assert_eq!(ProxyMode::Manual.as_str(), "manual");
         assert_eq!(ProxyMode::None.as_str(), "none");
+    }
+
+    #[test]
+    fn test_redact_proxy_url_hides_credentials() {
+        let redacted = redact_proxy_url("http://alice:secret@example.com:8080/path");
+        assert_eq!(redacted, "http://***:***@example.com:8080/path");
+        assert!(!redacted.contains("alice"));
+        assert!(!redacted.contains("secret"));
     }
 
     #[test]

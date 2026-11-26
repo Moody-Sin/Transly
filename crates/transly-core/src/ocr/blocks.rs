@@ -354,8 +354,11 @@ pub fn filter_blocks(blocks: Vec<OcrBlockDto>) -> Vec<OcrBlockDto> {
         .into_iter()
         .filter(|b| {
             let trimmed = b.text.trim();
-            // 单字符块通常是噪点或标点碎片，但 CJK 单字是完整的语义独立词（如「门」「开」「停」），不得误杀
-            if trimmed.chars().count() < 2 && !trimmed.chars().any(is_cjk) {
+            // 单字符块通常是噪点或标点碎片，但 CJK 单字是完整的语义独立词（如「门」「开」「停」），
+            // 西文单字母也可能是按钮/快捷键（如 A、X、I、m），不得误杀
+            if trimmed.chars().count() < 2
+                && !trimmed.chars().any(|c| is_cjk(c) || c.is_alphabetic())
+            {
                 return false;
             }
             // 纯符号/数字块无翻译价值（如页码、分隔线）
@@ -547,7 +550,7 @@ mod tests {
         let blocks = vec![
             mk("valid text", Some(0.9), 0.2), // 保留
             mk("   ", Some(0.9), 0.2),        // 空白 → 丢
-            mk("a", Some(0.9), 0.2),          // 西文单字符噪点 → 丢
+            mk("a", Some(0.9), 0.2),          // 有意义的单字母 → 保留
             mk("中", Some(0.9), 0.2),         // CJK 单字为完整语义词 → 保留
             mk("12345", Some(0.9), 0.2),      // 纯数字 → 丢
             mk("--- ===", Some(0.9), 0.2),    // 纯符号 → 丢
@@ -558,13 +561,14 @@ mod tests {
         let out = filter_blocks(blocks);
         assert_eq!(
             out.len(),
-            3,
+            4,
             "实际保留：{:?}",
             out.iter().map(|b| &b.text).collect::<Vec<_>>()
         );
         assert_eq!(out[0].text, "valid text");
-        assert_eq!(out[1].text, "中");
-        assert_eq!(out[2].text, "无置信度");
+        assert_eq!(out[1].text, "a");
+        assert_eq!(out[2].text, "中");
+        assert_eq!(out[3].text, "无置信度");
         // 重新编号
         assert_eq!(out[0].index, 0);
         assert_eq!(out[1].index, 1);

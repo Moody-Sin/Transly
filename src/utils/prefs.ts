@@ -26,6 +26,14 @@ export const DEFAULT_LOCALE: LocalePreference = 'zh-CN'
  */
 export const LOCALE_STORAGE_KEY = 'transly_locale'
 
+export const ENGINE_VALUES = ['google', 'offline', 'deepl', 'deepseek', 'openai'] as const
+export type EnginePreference = (typeof ENGINE_VALUES)[number]
+export const DEFAULT_ENGINE: EnginePreference = 'google'
+
+export const TARGET_LANGUAGE_VALUES = ['zh-CN', 'en', 'ja', 'ko', 'fr', 'de'] as const
+export type TargetLanguagePreference = (typeof TARGET_LANGUAGE_VALUES)[number]
+export const DEFAULT_TARGET_LANGUAGE: TargetLanguagePreference = 'zh-CN'
+
 export function parseThemePreference(raw: string | null | undefined): ThemePreference {
   return THEME_VALUES.find((value) => value === raw) ?? DEFAULT_THEME
 }
@@ -36,4 +44,14 @@ export function parseLlmStylePreference(raw: string | null | undefined): LlmStyl
 
 export function parseLocalePreference(raw: string | null | undefined): LocalePreference {
   return LOCALE_VALUES.find((value) => value === raw) ?? DEFAULT_LOCALE
+}
+
+export function parseEnginePreference(raw: string | null | undefined): EnginePreference {
+  return ENGINE_VALUES.find((value) => value === raw) ?? DEFAULT_ENGINE
+}
+
+export function parseTargetLanguagePreference(
+  raw: string | null | undefined,
+): TargetLanguagePreference {
+  return TARGET_LANGUAGE_VALUES.find((value) => value === raw) ?? DEFAULT_TARGET_LANGUAGE
 }

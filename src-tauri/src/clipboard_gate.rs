@@ -6,8 +6,16 @@ const MIN_CLIPBOARD_CHARS: usize = 2;
 
 /// 剪贴板去重：与上次内容相同则不重复触发翻译
 pub fn should_emit(last: &Mutex<String>, current: &str) -> bool {
+    should_emit_excluding(last, current, None)
+}
+
+/// 去重并跳过不应进入浮窗的内容，例如当前服务端鉴权 Token。
+pub fn should_emit_excluding(last: &Mutex<String>, current: &str, excluded: Option<&str>) -> bool {
     let trimmed = current.trim();
     if trimmed.chars().count() < MIN_CLIPBOARD_CHARS {
+        return false;
+    }
+    if excluded.is_some_and(|value| !value.is_empty() && value.trim() == trimmed) {
         return false;
     }
     let mut guard = match last.lock() {
@@ -99,6 +107,21 @@ mod tests {
         assert!(!should_emit(&last, "hello"));
         // 内容变化后重新放行
         assert!(should_emit(&last, "world"));
+    }
+
+    #[test]
+    fn test_should_emit_skips_excluded_token() {
+        let last = std::sync::Mutex::new(String::new());
+        assert!(!should_emit_excluding(
+            &last,
+            "server-secret-token",
+            Some("server-secret-token")
+        ));
+        assert!(should_emit_excluding(
+            &last,
+            "normal clipboard text",
+            Some("server-secret-token")
+        ));
     }
 
     #[test]

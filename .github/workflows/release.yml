@@ -1,18 +1,49 @@
 name: Release
 
 on:
-  workflow_dispatch:
   push:
     tags:
-      - 'v*'
+      - 'v*.*.*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
+  validate-release:
+    name: 发布版本与依赖校验
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 11.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: 'pnpm'
+      - name: 校验 tag 与应用/扩展版本一致性
+        run: node scripts/verify-release-version.mjs "$GITHUB_REF_NAME"
+      - name: 校验 pnpm 锁文件可复现安装
+        run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: 依赖漏洞审计 (high 阻断)
+        run: pnpm audit --audit-level=high
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - name: 校验 Cargo 锁文件
+        run: cargo metadata --locked --format-version 1 > /dev/null
+
   build-tauri:
     name: 构建桌面端 (${{ matrix.platform }})
+    needs: validate-release
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -25,19 +56,23 @@ jobs:
             platform: linux-x64
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: 安装 Node.js 与 pnpm
-        uses: pnpm/action-setup@v3
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
-          version: 9
-      - uses: actions/setup-node@v4
+          version: 11.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: 'pnpm'
 
       - name: 安装 Rust 工具链
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
 
       - name: 安装 Linux 系统依赖
         if: matrix.os == 'ubuntu-22.04'
@@ -58,7 +93,7 @@ jobs:
         run: pnpm run generate:bindings
 
       - name: 构建 Tauri 应用程序
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # 更新包签名私钥：缺失时 tauri-action 无法生成 .sig 与 latest.json。
@@ -88,8 +123,8 @@ jobs:
           fi
 
       - name: 上传 Windows 单文件便携版至 GitHub Release
-        uses: softprops/action-gh-release@v2
-        if: matrix.os == 'windows-latest' && startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        if: matrix.os == 'windows-latest'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -97,53 +132,88 @@ jobs:
 
   build-extension:
     name: 打包浏览器扩展 (.zip)
+    needs: validate-release
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: 安装 Node.js 与 pnpm
-        uses: pnpm/action-setup@v3
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
         with:
-          version: 9
-      - uses: actions/setup-node@v4
+          version: 11.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: 'pnpm'
 
+      - name: 计算扩展发布版本
+        run: echo "TRANSLY_EXT_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: 安装前端依赖
+        run: pnpm install --frozen-lockfile
+
       - name: 构建扩展
         run: |
-          pnpm install --frozen-lockfile
           # 从 git tag 注入版本号：manifest.json 里的硬编码版本会随 tag 变化而漂移，
           # 导致 Chrome Web Store 以「版本号未递增」拒绝上传。
-          # tag 形如 v0.3.0，需剥离前缀 v 才是合法 manifest version。
-          # 注意：workflow_dispatch 在分支上触发时 GITHUB_REF_NAME 是分支名（如 main），
-          # 直接注入会把非法版本号写进 manifest.json，因此只有 tag 触发才覆盖版本号，
-          # 其余情况交由 postbuild.mjs 保留 extension/package.json 中的合法版本号。
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            export TRANSLY_EXT_VERSION="${GITHUB_REF_NAME#v}"
-            echo "扩展版本号（来自 tag）：$TRANSLY_EXT_VERSION"
-          else
-            echo "非 tag 触发，沿用 extension/package.json 版本号"
-          fi
           pnpm --filter transly-extension run build
           pnpm --filter transly-extension run build:firefox
+
+      - name: 校验 Firefox 扩展包
+        run: node scripts/test-firefox-package.mjs
 
       - name: 压缩扩展产物
         run: |
           cd extension/dist
-          zip -r ../../transly-extension-${{ github.ref_name }}.zip ./*
+          zip -r "../../transly-extension-${GITHUB_REF_NAME}.zip" ./*
           cd ../..
           # Firefox 专属产物（gecko ID 与 background.scripts 兼容层）
           cd extension/dist-firefox
-          zip -r ../../transly-extension-firefox-${{ github.ref_name }}.zip ./*
+          zip -r "../../transly-extension-firefox-${GITHUB_REF_NAME}.zip" ./*
           cd ../..
+          for archive in transly-extension-*.zip; do
+            unzip -t "$archive"
+          done
 
       - name: 上传扩展发布产物至 GitHub Release
-        uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           files: |
             transly-extension-${{ github.ref_name }}.zip
             transly-extension-firefox-${{ github.ref_name }}.zip
+
+  publish-checksums:
+    name: 生成并发布 SHA256SUMS
+    needs: [build-tauri, build-extension]
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: 下载 Release 资产并生成 SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-assets
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir release-assets --clobber
+          cd release-assets
+          rm -f SHA256SUMS
+          find . -maxdepth 1 -type f -printf '%f\n' | sort | while IFS= read -r file; do
+            sha256sum "$file"
+          done > SHA256SUMS
+          test -s SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 上传 SHA256SUMS
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          files: release-assets/SHA256SUMS

@@ -1,13 +1,9 @@
-//! SubRip (.srt) 字幕解析与重构
-
+/// SubRip (.srt) 字幕解析与重构
+///
+/// 解析时把原文按**原始行模板**切片，只把字幕文本区间标记为可替换，
+/// 其余行（注释、孤立行、序号、时间轴、空行、尾部换行）全部原样保留，
+/// 确保翻译/还原后字幕文件布局与原文 1:1 一致。
 use super::ParsedDocument;
-
-#[derive(Debug, Clone)]
-struct SrtEntry {
-    index_line: String,
-    timecode_line: String,
-    original_text: String,
-}
 
 /// 检测内容采用的主要换行符格式（CRLF 或 LF）
 fn detect_eol(content: &str) -> &'static str {
@@ -18,12 +14,28 @@ fn detect_eol(content: &str) -> &'static str {
     }
 }
 
+/// 取行文本（去掉行尾 `\r`/`\n`）
+fn line_text(line: &str) -> &str {
+    line.trim_end_matches(['\r', '\n'])
+}
+
+/// 取行尾换行符（可能为空，代表文件末行无换行）
+fn line_sep(line: &str) -> &str {
+    &line[line_text(line).len()..]
+}
+
+/// 重构片段：Literal 原样输出，Translation 输出译文并补上末行原有换行符
+enum Piece {
+    Literal(String),
+    Translation(usize, String),
+}
+
 /// 解析 SubRip (.srt) 字幕文件，提取字幕文本并返回重构闭包。
 ///
 /// 算法原理与边界保护：
 /// 1. 严格锁定序号行与时间轴行（`00:00:00,000 --> 00:00:00,000`），100% 原样保留；
 /// 2. 提取每个字幕块中的多行文字，将其聚合成单个待翻译块（保留内部换行），送往翻译流水线；
-/// 3. 重构时保持原序号、原时间轴和原格式顺序，仅回填翻译后的字幕文本；
+/// 3. 重构时保持原序号、原时间轴、注释行、孤立行与尾部换行，仅回填翻译后的字幕文本；
 /// 4. 自动保留文件原有的换行风格（CRLF / LF）。
 pub fn parse_srt(content: &str) -> ParsedDocument {
     if content.trim().is_empty() {
@@ -31,91 +43,98 @@ pub fn parse_srt(content: &str) -> ParsedDocument {
     }
 
     let eol = detect_eol(content);
-    let mut entries = Vec::new();
+    // split_inclusive 保留行尾换行符，确保能 1:1 还原布局
+    let raw_lines: Vec<&str> = content.split_inclusive('\n').collect();
 
-    // 统一规范化换行切分
-    let raw_lines: Vec<&str> = content.lines().collect();
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut chunks: Vec<String> = Vec::new();
+
     let mut i = 0;
-
     while i < raw_lines.len() {
-        // 跳过空行
-        while i < raw_lines.len() && raw_lines[i].trim().is_empty() {
+        let cur = line_text(raw_lines[i]);
+
+        // 空行原样保留
+        if cur.trim().is_empty() {
+            pieces.push(Piece::Literal(raw_lines[i].to_string()));
             i += 1;
-        }
-        if i >= raw_lines.len() {
-            break;
+            continue;
         }
 
-        let first_line = raw_lines[i].trim();
+        // 判定条目起始：下一行是时间轴
+        let next_is_timecode =
+            i + 1 < raw_lines.len() && line_text(raw_lines[i + 1]).contains("-->");
 
-        // 检查下一行是否是时间轴行（包含 -->）
-        if i + 1 < raw_lines.len() && raw_lines[i + 1].contains("-->") {
-            let index_line = first_line.to_string();
-            let timecode_line = raw_lines[i + 1].trim().to_string();
+        if next_is_timecode {
+            // 序号行 + 时间轴行原样保留
+            pieces.push(Piece::Literal(raw_lines[i].to_string()));
+            pieces.push(Piece::Literal(raw_lines[i + 1].to_string()));
             i += 2;
 
-            let mut text_lines = Vec::new();
-            while i < raw_lines.len() && !raw_lines[i].trim().is_empty() {
-                // 如果紧跟着又是一行看起来像数字且下一行是时间轴，则停止（兼容无空行分割的异常 SRT）
+            // 收集文本行
+            let mut text_lines: Vec<&str> = Vec::new();
+            let mut last_sep = String::new();
+            while i < raw_lines.len() && !line_text(raw_lines[i]).trim().is_empty() {
+                // 兼容无空行分隔的异常 SRT：当前行像序号且下一行是时间轴则结束
                 if i + 1 < raw_lines.len()
-                    && raw_lines[i].trim().parse::<u32>().is_ok()
-                    && raw_lines[i + 1].contains("-->")
+                    && line_text(raw_lines[i]).trim().parse::<u32>().is_ok()
+                    && line_text(raw_lines[i + 1]).contains("-->")
                 {
                     break;
                 }
-                text_lines.push(raw_lines[i]);
+                text_lines.push(line_text(raw_lines[i]));
+                last_sep = line_sep(raw_lines[i]).to_string();
                 i += 1;
             }
 
-            entries.push(SrtEntry {
-                index_line,
-                timecode_line,
-                original_text: text_lines.join(eol),
-            });
-        } else if first_line.contains("-->") {
-            // 容错：个别字幕文件遗漏了序号行，首行即时间轴
-            let index_line = (entries.len() + 1).to_string();
-            let timecode_line = first_line.to_string();
+            let idx = chunks.len();
+            chunks.push(text_lines.join(eol));
+            pieces.push(Piece::Translation(idx, last_sep));
+        } else if cur.trim().contains("-->") {
+            // 容错：个别字幕文件遗漏序号行，首行即时间轴
+            pieces.push(Piece::Literal(raw_lines[i].to_string()));
             i += 1;
 
-            let mut text_lines = Vec::new();
-            while i < raw_lines.len() && !raw_lines[i].trim().is_empty() {
+            let mut text_lines: Vec<&str> = Vec::new();
+            let mut last_sep = String::new();
+            while i < raw_lines.len() && !line_text(raw_lines[i]).trim().is_empty() {
                 if i + 1 < raw_lines.len()
-                    && (raw_lines[i].trim().parse::<u32>().is_ok() || raw_lines[i].contains("-->"))
-                    && raw_lines[i + 1].contains("-->")
+                    && (line_text(raw_lines[i]).trim().parse::<u32>().is_ok()
+                        || line_text(raw_lines[i]).contains("-->"))
+                    && line_text(raw_lines[i + 1]).contains("-->")
                 {
                     break;
                 }
-                text_lines.push(raw_lines[i]);
+                text_lines.push(line_text(raw_lines[i]));
+                last_sep = line_sep(raw_lines[i]).to_string();
                 i += 1;
             }
 
-            entries.push(SrtEntry {
-                index_line,
-                timecode_line,
-                original_text: text_lines.join(eol),
-            });
+            let idx = chunks.len();
+            chunks.push(text_lines.join(eol));
+            pieces.push(Piece::Translation(idx, last_sep));
         } else {
-            // 其它无法识别的孤立行，跳过
+            // 未知行（注释、孤立行等）原样保留
+            pieces.push(Piece::Literal(raw_lines[i].to_string()));
             i += 1;
         }
     }
 
-    let chunks: Vec<String> = entries.iter().map(|e| e.original_text.clone()).collect();
-
     let content_len = content.len();
+    let fallback_chunks = chunks.clone();
     let reconstructor = Box::new(move |translated: Vec<String>| {
         let mut out = String::with_capacity(content_len);
-        for (idx, entry) in entries.into_iter().enumerate() {
-            out.push_str(&entry.index_line);
-            out.push_str(eol);
-            out.push_str(&entry.timecode_line);
-            out.push_str(eol);
-
-            let trans = translated.get(idx).cloned().unwrap_or(entry.original_text);
-            out.push_str(&trans);
-            out.push_str(eol);
-            out.push_str(eol);
+        for piece in pieces {
+            match piece {
+                Piece::Literal(s) => out.push_str(&s),
+                Piece::Translation(idx, sep) => {
+                    let trans = translated
+                        .get(idx)
+                        .cloned()
+                        .unwrap_or_else(|| fallback_chunks[idx].clone());
+                    out.push_str(&trans);
+                    out.push_str(&sep);
+                }
+            }
         }
         out
     });
@@ -165,9 +184,22 @@ Enjoy your movie!
 2
 00:00:05,500 --> 00:00:08,200
 祝您观影愉快！
-
 ";
         assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn test_parse_srt_preserves_unknown_lines_and_exact_layout() {
+        let content = "NOTE keep this line\r\n\r\n1\r\n00:00:01,000 --> 00:00:02,000\r\nHello\r\n\r\nmalformed trailer\r\n";
+        let (chunks, recon) = parse_srt(content);
+        assert_eq!(chunks, vec!["Hello"]);
+        let translated = recon(vec!["你好".into()]);
+        assert_eq!(
+            translated,
+            "NOTE keep this line\r\n\r\n1\r\n00:00:01,000 --> 00:00:02,000\r\n你好\r\n\r\nmalformed trailer\r\n"
+        );
+        let (_, roundtrip) = parse_srt(content);
+        assert_eq!(roundtrip(vec!["Hello".into()]), content);
     }
 
     #[test]

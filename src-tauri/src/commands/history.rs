@@ -2,6 +2,22 @@
 
 use super::*;
 
+pub const MAX_GLOSSARY_TERM_CHARS: usize = 4_096;
+pub const MAX_GLOSSARY_IMPORT_TERMS: usize = 10_000;
+pub const MAX_HISTORY_KEYWORD_CHARS: usize = 256;
+
+pub fn validate_glossary_input(source: &str, target: &str) -> Result<(), String> {
+    if source.trim().is_empty() || target.trim().is_empty() {
+        return Err("术语内容不能为空".to_string());
+    }
+    if source.chars().count() > MAX_GLOSSARY_TERM_CHARS
+        || target.chars().count() > MAX_GLOSSARY_TERM_CHARS
+    {
+        return Err("术语内容超过长度上限".to_string());
+    }
+    Ok(())
+}
+
 #[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct GlossaryTermDto {
     pub source: String,
@@ -18,6 +34,7 @@ pub async fn add_glossary_term(
     cache: tauri::State<'_, Arc<TranslationCache>>,
     glossary: tauri::State<'_, Arc<RwLock<Glossary>>>,
 ) -> Result<(), String> {
+    validate_glossary_input(&source, &target)?;
     // SQLite 写入为同步阻塞 I/O，禁止占用 async 运行时工作线程
     let is_match_case = match_case.unwrap_or(true);
     let cache_ref = cache.inner().clone();
@@ -41,12 +58,15 @@ pub async fn import_glossary_terms(
     cache: tauri::State<'_, Arc<TranslationCache>>,
     glossary: tauri::State<'_, Arc<RwLock<Glossary>>>,
 ) -> Result<u32, String> {
+    if terms.len() > MAX_GLOSSARY_IMPORT_TERMS {
+        return Err("术语导入条目超过上限".to_string());
+    }
     let valid_terms: Vec<GlossaryTermDto> = terms
         .into_iter()
         .filter_map(|t| {
             let src = t.source.trim().to_string();
             let tgt = t.target.trim().to_string();
-            if src.is_empty() || tgt.is_empty() {
+            if validate_glossary_input(&src, &tgt).is_err() {
                 None
             } else {
                 Some(GlossaryTermDto {
@@ -164,6 +184,9 @@ pub async fn get_translation_history(
     offset: u32,
     cache: tauri::State<'_, Arc<TranslationCache>>,
 ) -> Result<Vec<CacheEntry>, String> {
+    if limit > 1_000_000 {
+        return Err("历史读取数量超过上限".to_string());
+    }
     // SQLite 同步 I/O 禁止占用 async 工作线程
     let cache_ref = cache.inner().clone();
     tokio::task::spawn_blocking(move || {
@@ -184,6 +207,9 @@ pub async fn search_translation_history(
     offset: u32,
     cache: tauri::State<'_, Arc<TranslationCache>>,
 ) -> Result<Vec<CacheEntry>, String> {
+    if keyword.chars().count() > MAX_HISTORY_KEYWORD_CHARS {
+        return Err("历史搜索关键词超过长度上限".to_string());
+    }
     let cache_ref = cache.inner().clone();
     tokio::task::spawn_blocking(move || {
         cache_ref
@@ -240,6 +266,20 @@ fn resolve_downloads_dir() -> std::path::PathBuf {
     std::env::temp_dir()
 }
 
+pub(crate) fn next_export_path(dir: &std::path::Path, stamp: u64, ext: &str) -> std::path::PathBuf {
+    let base = dir.join(format!("transly-history-{stamp}.{ext}"));
+    if !base.exists() {
+        return base;
+    }
+    for suffix in 1..=10_000 {
+        let candidate = dir.join(format!("transly-history-{stamp}-{suffix}.{ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("transly-history-{stamp}-overflow.{ext}"))
+}
+
 /// 流式将翻译历史记录导出为本地文件（写入用户 Downloads 目录），零大内存 IPC 传输与 UI 阻塞
 #[tauri::command]
 #[specta::specta]
@@ -260,10 +300,14 @@ pub async fn export_translation_history(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let filename = format!("transly-history-{now}.{ext}");
-        let file_path = downloads_dir.join(&filename);
+        let file_path = next_export_path(&downloads_dir, now, ext);
         let file = std::fs::File::create(&file_path)
             .map_err(|e| format!("创建导出文件失败 ({file_path:?}): {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600));
+        }
         let mut writer = std::io::BufWriter::new(file);
         let count = cache_ref
             .export_history_to_writer(&mut writer, ext, keyword.as_deref())

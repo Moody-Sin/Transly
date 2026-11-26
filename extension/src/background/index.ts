@@ -3,7 +3,7 @@ import {
   normalizeLoopbackServerUrl,
   normalizeServerPort,
 } from '../shared/serverUrl'
-import { normalizeSiteRule } from '../shared/siteRules'
+import { normalizeSiteRule, normalizeTranslationMode } from '../shared/siteRules'
 
 async function getServerUrl(): Promise<string> {
   const result = await chrome.storage.local.get(['transly_server_url', 'transly_server_port'])
@@ -222,12 +222,23 @@ interface TaskProgressState {
   failedCount?: number
 }
 
-// 每个 Tab 独立维护翻译进度快照。
-// 标签页关闭时必须清理：Service Worker 生命周期很长，不清理会随使用时长累积。
+// 每个 Tab 独立维护翻译进度快照，并写入 storage.local，避免 Service Worker 休眠后状态丢失。
 const tabProgressMap = new Map<number, TaskProgressState>()
+const progressStorageKey = (tabId: number) => `transly_progress_${tabId}`
+async function saveProgress(tabId: number, state: TaskProgressState) {
+  await chrome.storage.local.set({ [progressStorageKey(tabId)]: state })
+}
+async function clearProgress(tabId: number) {
+  tabProgressMap.delete(tabId)
+  await chrome.storage.local.remove(progressStorageKey(tabId))
+}
+function setProgress(tabId: number, state: TaskProgressState) {
+  tabProgressMap.set(tabId, state)
+  void saveProgress(tabId, state)
+}
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  tabProgressMap.delete(tabId)
+  void clearProgress(tabId)
 })
 
 // 导航到新页面时旧页面的进度已无意义，一并丢弃。
@@ -235,7 +246,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // 该权限仅用于读取 URL 以匹配「为此站点记住自动翻译」规则，不读取页面内容。
 chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   if (changeInfo.status === 'loading') {
-    tabProgressMap.delete(tabId)
+    void clearProgress(tabId)
   }
 })
 
@@ -260,7 +271,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   if (message.type === 'TRANSLATION_STARTED') {
     setBadge(tabId, '0%', '#4f46e5')
     if (tabId) {
-      tabProgressMap.set(tabId, {
+      setProgress(tabId, {
         generation: message.generation,
         status: 'translating',
         completed: 0,
@@ -272,7 +283,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     const pct = message.total > 0 ? Math.round((message.completed / message.total) * 100) : 0
     setBadge(tabId, `${pct}%`, message.failedBatches > 0 ? '#f59e0b' : '#4f46e5')
     if (tabId) {
-      tabProgressMap.set(tabId, {
+      setProgress(tabId, {
         generation: message.generation,
         status: 'translating',
         completed: message.completed,
@@ -287,7 +298,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
     const partial = message.type === 'TRANSLATION_PARTIAL_FAILED'
     setBadge(tabId, partial ? 'WARN' : 'DONE', partial ? '#f59e0b' : '#10b981')
     if (tabId) {
-      tabProgressMap.set(tabId, {
+      setProgress(tabId, {
         generation: message.generation,
         status: partial ? 'partially_failed' : 'finished',
         completed: message.completed,
@@ -302,7 +313,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   } else if (message.type === 'TRANSLATION_CANCELLED') {
     setBadge(tabId, '')
     if (tabId) {
-      tabProgressMap.set(tabId, {
+      setProgress(tabId, {
         generation: message.generation,
         status: 'cancelled',
         completed: message.completed || 0,
@@ -314,7 +325,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   } else if (message.type === 'TRANSLATION_RESTORED') {
     setBadge(tabId, '')
     if (tabId) {
-      tabProgressMap.set(tabId, {
+      setProgress(tabId, {
         generation: message.generation,
         status: 'restored',
         completed: 0,
@@ -326,7 +337,7 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   } else if (message.type === 'TRANSLATION_FAILED') {
     setBadge(tabId, 'ERR', '#ef4444')
     if (tabId) {
-      tabProgressMap.set(tabId, {
+      setProgress(tabId, {
         generation: message.generation,
         status: 'failed',
         completed: message.completed || 0,
@@ -432,8 +443,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
   if (message.type === 'GET_TASK_PROGRESS') {
     const queryTabId = message.tabId
-    const state = (queryTabId && tabProgressMap.get(queryTabId)) || null
-    sendResponse({ ok: true, state })
+    if (!queryTabId) {
+      sendResponse({ ok: true, state: null })
+      return true
+    }
+    chrome.storage.local.get(progressStorageKey(queryTabId)).then((stored) => {
+      const state = tabProgressMap.get(queryTabId) || stored[progressStorageKey(queryTabId)] || null
+      sendResponse({ ok: true, state })
+    })
     return true
   }
 
@@ -590,12 +607,24 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       const rules = cfg.transly_site_rules || {}
       const siteRule = normalizeSiteRule(rules[host])
       if (siteRule.auto && cfg.transly_server_token) {
+        // 自动翻译依赖站点级可选宿主权限（用户在 Popup 开启自动翻译时授予）。
+        // 未授予时导航事件无 activeTab 授权，注入会被拒绝，故先检查权限再注入。
+        const originPattern = `${url.protocol}//${url.host}/*`
+        const granted = await chrome.permissions
+          .contains({ origins: [originPattern] })
+          .catch(() => false)
+        if (!granted) {
+          console.warn(
+            `[Transly] 站点 ${host} 未授予自动翻译权限，跳过自动注入。请在插件弹窗重新勾选以授权。`,
+          )
+          return
+        }
         await ensureContentScriptInjected(tabId)
         chrome.tabs.sendMessage(tabId, {
           type: 'START_PAGE_TRANSLATION',
           target_lang: siteRule.targetLang || cfg.transly_target_lang || 'zh-CN',
           engine: siteRule.engine || cfg.transly_engine || 'google',
-          mode: cfg.transly_mode || 'replace',
+          mode: normalizeTranslationMode(cfg.transly_mode),
         })
       }
     } catch (err) {

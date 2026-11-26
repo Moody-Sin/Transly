@@ -26,6 +26,16 @@ pub fn is_accessibility_trusted() -> bool {
 /// 全局剪贴板自动化互斥锁，确保划词悬浮呼出与原地替换模拟流程不发生并发抢占
 static CLIPBOARD_SIMULATION_MUTEX: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// 判断是否应恢复原剪贴板：仅当当前剪贴板仍等于本流程模拟复制写入的文本。
+///
+/// 任一为 `None`（未读取到或本次未写入）时保守不还原，避免覆盖用户新内容。
+fn should_restore_clipboard(current: Option<&str>, simulated: Option<&str>) -> bool {
+    match (current, simulated) {
+        (Some(cur), Some(sim)) => cur == sim,
+        _ => false,
+    }
+}
+
 pub struct SelectionContext {
     pub sel_flag: Arc<std::sync::atomic::AtomicBool>,
     pub counter: Arc<std::sync::atomic::AtomicU64>,
@@ -403,6 +413,9 @@ pub fn trigger_selection_translation(
         )
         .await;
 
+        // 本流程通过模拟 Ctrl+C 写入的文本，用于判断稍后能否安全还原剪贴板
+        let simulated_text = detected_text.clone();
+
         // 3. 提取剪贴板文本并唤起轻量悬浮窗
         if let Some(text) = detected_text {
             if !text.trim().is_empty() {
@@ -430,14 +443,45 @@ pub fn trigger_selection_translation(
             }
         }
 
-        // 4. 恢复原剪贴板内容，避免污染用户复制历史
+        // 4. 恢复原剪贴板内容，避免污染用户复制历史。
+        //
+        // 仅当当前剪贴板仍等于本流程模拟复制写入的文本时才还原：
+        // 若用户在等待/翻译期间复制了新内容，必须放弃还原，保留用户新内容，
+        // 否则会覆盖用户刚复制的密码、代码等。判据与原地替换路径保持一致。
         if let Some(old_clipboard) = old_clipboard {
-            if let Err(e) = handle.clipboard().write_text(old_clipboard) {
-                eprintln!("[Clipboard Warning] 划词后恢复原剪贴板失败（可能被外部锁占用）: {e}");
+            let current = handle.clipboard().read_text().ok();
+            if should_restore_clipboard(current.as_deref(), simulated_text.as_deref()) {
+                if let Err(e) = handle.clipboard().write_text(old_clipboard) {
+                    eprintln!(
+                        "[Clipboard Warning] 划词后恢复原剪贴板失败（可能被外部锁占用）: {e}"
+                    );
+                }
+            } else {
+                eprintln!("[Selection Warning] 划词等待期间用户复制了新内容，放弃恢复剪贴板");
             }
         }
 
         // 无论成败均释放抑制标志，避免剪贴板监听被永久抑制
         sel_flag.store(false, Ordering::SeqCst);
     });
+}
+
+#[cfg(test)]
+mod clipboard_restore_tests {
+    use super::should_restore_clipboard;
+
+    #[test]
+    fn test_restore_only_when_clipboard_still_holds_simulated_text() {
+        // 当前剪贴板仍等于本流程写入的选区文本 → 可安全还原
+        assert!(should_restore_clipboard(Some("selected"), Some("selected")));
+        // 用户期间复制了新内容 → 必须放弃还原，保留用户内容
+        assert!(!should_restore_clipboard(
+            Some("user-new-copy"),
+            Some("selected")
+        ));
+        // 未读取到当前值 → 保守不还原
+        assert!(!should_restore_clipboard(None, Some("selected")));
+        // 本次未写入文本 → 不还原
+        assert!(!should_restore_clipboard(Some("x"), None));
+    }
 }

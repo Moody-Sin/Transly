@@ -1,5 +1,5 @@
 import { applyStaticTranslations, t } from '../i18n'
-import { normalizeSiteRule } from '../shared/siteRules'
+import { normalizeSiteRule, normalizeTranslationMode } from '../shared/siteRules'
 
 /**
  * 把后端返回的错误标识映射为本地化文案。
@@ -57,7 +57,7 @@ chrome.storage.local.get(
     if (res.transly_target_lang && selectLang) {
       selectLang.value = res.transly_target_lang
     }
-    const mode = res.transly_mode || 'replace'
+    const mode = normalizeTranslationMode(res.transly_mode)
     const radio = document.querySelector<HTMLInputElement>(
       `input[name="transly_mode"][value="${mode}"]`,
     )
@@ -68,7 +68,7 @@ chrome.storage.local.get(
 document.querySelectorAll<HTMLInputElement>('input[name="transly_mode"]').forEach((el) => {
   el.addEventListener('change', () => {
     if (el.checked) {
-      chrome.storage.local.set({ transly_mode: el.value })
+      chrome.storage.local.set({ transly_mode: normalizeTranslationMode(el.value) })
     }
   })
 })
@@ -89,11 +89,15 @@ if (btnToggleSiteRules && siteRulesDetails) {
 }
 
 let currentHost: string | null = null
+let currentOriginPattern: string | null = null
+
+let siteRuleWriteQueue = Promise.resolve()
 
 function saveCurrentSiteRule() {
   const host = currentHost
   if (!host) return
-  chrome.storage.local.get(['transly_site_rules'], (res) => {
+  siteRuleWriteQueue = siteRuleWriteQueue.then(async () => {
+    const res = await chrome.storage.local.get(['transly_site_rules'])
     const rules = res.transly_site_rules || {}
     const auto = checkSiteAuto ? checkSiteAuto.checked : false
     const targetLang = selectSiteLang && selectSiteLang.value ? selectSiteLang.value : undefined
@@ -111,7 +115,7 @@ function saveCurrentSiteRule() {
         disableInputAssistant,
       }
     }
-    chrome.storage.local.set({ transly_site_rules: rules })
+    await chrome.storage.local.set({ transly_site_rules: rules })
   })
 }
 
@@ -121,6 +125,7 @@ chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
     try {
       const url = new URL(tab.url)
       currentHost = url.hostname
+      currentOriginPattern = `${url.protocol}//${url.host}/*`
       chrome.storage.local.get(['transly_site_rules'], (res) => {
         const rules = res.transly_site_rules || {}
         const rule = normalizeSiteRule(rules[url.hostname])
@@ -143,7 +148,29 @@ chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
   }
 })
 
-if (checkSiteAuto) checkSiteAuto.addEventListener('change', saveCurrentSiteRule)
+// 开启「为此站点记住自动翻译」需要该站点的可选宿主权限。
+// 必须在用户手势（change 事件）内申请，否则导航到该站点时无法自动注入脚本。
+if (checkSiteAuto)
+  checkSiteAuto.addEventListener('change', () => {
+    if (checkSiteAuto.checked && currentOriginPattern) {
+      // permissions.request 必须在用户手势同步上下文调用，故不放在 await 之后
+      const request = chrome.permissions.request({ origins: [currentOriginPattern] })
+      request
+        .then((granted) => {
+          if (!granted) {
+            checkSiteAuto.checked = false
+            return
+          }
+          saveCurrentSiteRule()
+        })
+        .catch((err) => {
+          console.warn('[Transly] 申请站点自动翻译权限失败:', err)
+          checkSiteAuto.checked = false
+        })
+      return
+    }
+    saveCurrentSiteRule()
+  })
 if (selectSiteLang) selectSiteLang.addEventListener('change', saveCurrentSiteRule)
 if (inputSiteExclude) inputSiteExclude.addEventListener('input', saveCurrentSiteRule)
 if (checkSiteDisableInput) checkSiteDisableInput.addEventListener('change', saveCurrentSiteRule)
@@ -414,7 +441,7 @@ btnTranslate.addEventListener('click', async () => {
 
   const targetLang = selectLang ? selectLang.value : 'zh-CN'
   const modeRadio = document.querySelector<HTMLInputElement>('input[name="transly_mode"]:checked')
-  const mode = modeRadio ? modeRadio.value : 'replace'
+  const mode = normalizeTranslationMode(modeRadio?.value)
 
   chrome.tabs.sendMessage(tab.id, {
     type: 'START_PAGE_TRANSLATION',

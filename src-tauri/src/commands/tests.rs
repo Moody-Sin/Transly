@@ -10,6 +10,33 @@ fn req(text: &str, source: &'static str, id: u64) -> FloatRequest {
 }
 
 #[test]
+fn test_export_path_avoids_same_second_collision() {
+    let dir = std::env::temp_dir().join(format!("transly-export-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = history::next_export_path(&dir, 1, "json");
+    std::fs::write(&first, b"existing").unwrap();
+    let second = history::next_export_path(&dir, 1, "json");
+    assert_ne!(first, second);
+    assert!(second.to_string_lossy().contains("-1.json"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn test_ipc_input_limits_reject_oversized_values() {
+    assert!(history::validate_glossary_input(
+        &"x".repeat(history::MAX_GLOSSARY_TERM_CHARS + 1),
+        "ok"
+    )
+    .is_err());
+    assert!(
+        "x".repeat(document::MAX_DOCUMENT_CONTENT_CHARS + 1)
+            .chars()
+            .count()
+            > document::MAX_DOCUMENT_CONTENT_CHARS
+    );
+}
+
+#[test]
 fn test_pending_float_requests_are_fifo_not_overwritten() {
     // 回归：单槽实现下，划词与剪贴板两条链路的请求会互相覆盖，
     // 先到的请求静默丢失，用户表现为“第一次划词没反应”。

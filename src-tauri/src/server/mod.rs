@@ -356,7 +356,14 @@ async fn pair_request_handler(
     Json(payload): Json<PairRequestPayload>,
 ) -> Result<Json<PairRequestResponse>, StatusCode> {
     let client_id = payload.client_id.trim();
-    if client_id.is_empty() || client_id.len() > 128 {
+    if client_id.is_empty() || client_id.chars().count() > 128 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if payload
+        .browser_hint
+        .as_deref()
+        .is_some_and(|hint| hint.chars().count() > pairing::MAX_BROWSER_HINT_CHARS)
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
     let (session_id, expires_in) = match state

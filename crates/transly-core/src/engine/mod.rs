@@ -139,7 +139,8 @@ pub(crate) fn build_timed_client_with_proxy(
                 }
                 Err(err) => {
                     eprintln!(
-                        "[transly] 配置代理地址 '{normalized}' 失败: {err}。已退化为默认连接策略。"
+                        "[transly] 配置代理地址 '{}' 失败: {err}。已退化为默认连接策略。",
+                        crate::proxy::redact_proxy_url(&normalized)
                     );
                 }
             }
@@ -213,13 +214,25 @@ pub trait TranslateEngine: Send + Sync {
 
     /// 逐项批量翻译（支持部分成功与部分失败容错隔离）。
     /// 默认实现优先调用 translate_batch，若整体失败则回退至逐项翻译以隔离故障项。
+    ///
+    /// **关键约束**：批量 HTTP/鉴权/限流类错误（429/401/413 等）不得逐项放大，
+    /// 否则 30 项批量一次失败就产生 30+ 次请求，进一步限流/封禁。
+    /// 只有可证明的**格式/解析类**错误才允许逐项降级（单条内容损坏不拖累整批）。
     async fn translate_batch_tolerant(
         &self,
         requests: &[TranslationRequest],
     ) -> Vec<Result<TranslationResponse>> {
         match self.translate_batch(requests).await {
             Ok(results) => results.into_iter().map(Ok).collect(),
-            Err(_) => {
+            Err(err) => {
+                // 致命错误直接整批返回失败，不逐项放大请求
+                if batch_error_is_fatal(&err) {
+                    let msg = err.to_string();
+                    return requests
+                        .iter()
+                        .map(|_| Err(crate::Error::Internal(msg.clone())))
+                        .collect();
+                }
                 let mut tolerant = Vec::with_capacity(requests.len());
                 for req in requests {
                     tolerant.push(self.translate(req).await);
@@ -227,6 +240,28 @@ pub trait TranslateEngine: Send + Sync {
                 tolerant
             }
         }
+    }
+}
+
+/// 判定批量错误是否为致命错误（不可逐项降级）。
+///
+/// 鉴权、限流、请求大小等 HTTP 层错误对每一项都同样致命，逐项重试只会放大请求；
+/// 只有格式/解析类错误（可能是单条内容损坏）才值得逐项隔离。
+fn batch_error_is_fatal(err: &crate::Error) -> bool {
+    match err {
+        crate::Error::Engine { message, .. } => {
+            if let Some(status) = crate::error::extract_http_status(message) {
+                return status == 429 || (400..=499).contains(&status);
+            }
+            // 网络/连接错误也可视为致命（逐项重试同样失败）
+            message.contains("连接")
+                || message.contains("timeout")
+                || message.contains("refused")
+                || message.contains("网络")
+        }
+        crate::Error::MissingCredentials(_) => true,
+        crate::Error::Input(_) => true,
+        _ => false,
     }
 }
 
@@ -411,6 +446,13 @@ mod tests {
     }
 
     #[test]
+    fn test_non_retryable_http_statuses_are_not_retried() {
+        for status in [400, 401, 403, 404, 413] {
+            assert!(!is_transient_retryable_status(status), "{status} 不应重试");
+        }
+    }
+
+    #[test]
     fn test_is_transient_retryable_status() {
         assert!(is_transient_retryable_status(429));
         assert!(is_transient_retryable_status(500));
@@ -423,6 +465,71 @@ mod tests {
         assert!(!is_transient_retryable_status(401));
         assert!(!is_transient_retryable_status(403));
         assert!(!is_transient_retryable_status(404));
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingStubEngine {
+        batch_calls: AtomicUsize,
+        item_calls: AtomicUsize,
+        fail_status: u16,
+    }
+
+    #[async_trait]
+    impl TranslateEngine for CountingStubEngine {
+        fn id(&self) -> &str {
+            "stub"
+        }
+        fn name(&self) -> &str {
+            "Stub"
+        }
+        async fn translate(&self, _req: &TranslationRequest) -> Result<TranslationResponse> {
+            self.item_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(TranslationResponse {
+                text: "x".into(),
+                detected_source_lang: None,
+                engine: "stub".into(),
+            })
+        }
+        async fn translate_batch(
+            &self,
+            _requests: &[TranslationRequest],
+        ) -> Result<Vec<TranslationResponse>> {
+            self.batch_calls.fetch_add(1, Ordering::SeqCst);
+            Err(crate::Error::Engine {
+                engine: "stub".into(),
+                message: format!("批量错误 (HTTP {})", self.fail_status),
+            })
+        }
+    }
+
+    /// 回归：批量返回 429 等致命错误时，tolerant 不得逐项放大请求。
+    /// 旧默认实现会 1 次批量失败 → N 次单项请求，加剧限流。
+    #[tokio::test]
+    async fn test_fatal_batch_error_does_not_fan_out_to_item_requests() {
+        for status in [429u16, 401, 413] {
+            let engine = CountingStubEngine {
+                batch_calls: AtomicUsize::new(0),
+                item_calls: AtomicUsize::new(0),
+                fail_status: status,
+            };
+            let reqs: Vec<TranslationRequest> = (0..5)
+                .map(|i| TranslationRequest {
+                    text: format!("t{i}"),
+                    source_lang: "auto".into(),
+                    target_lang: "zh-CN".into(),
+                })
+                .collect();
+            let results = engine.translate_batch_tolerant(&reqs).await;
+            assert_eq!(results.len(), 5);
+            assert!(results.iter().all(|r| r.is_err()));
+            assert_eq!(engine.batch_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                engine.item_calls.load(Ordering::SeqCst),
+                0,
+                "HTTP {status} 属致命错误，不得逐项放大请求"
+            );
+        }
     }
 
     #[test]

@@ -30,6 +30,10 @@ pub const PAIRING_MIN_REQUEST_INTERVAL_SECS: u64 = 5;
 /// （灌满仅需约 50 秒，而首个会话要到 60 秒才过期）。当前 3/15×60 = 12 < 16。
 pub const PAIRING_GLOBAL_WINDOW_SECS: u64 = 15;
 pub const PAIRING_GLOBAL_BURST: usize = 3;
+/// 按 client_id 记录的节流表硬上限，避免随机 ID 造成无界增长。
+pub const MAX_CLIENT_THROTTLE_ENTRIES: usize = MAX_PENDING_SESSIONS * 4;
+/// 浏览器提示仅用于桌面端展示，限制长度避免配对请求携带超大字符串。
+pub const MAX_BROWSER_HINT_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -95,6 +99,12 @@ impl PairingManager {
         }
     }
 
+    /// 测试专用：当前按 client_id 节流表的条目数（用于验证硬上限）。
+    #[cfg(test)]
+    pub async fn throttle_table_len(&self) -> usize {
+        self.last_request_at.read().await.len()
+    }
+
     /// 创建一个有效期 60 秒的配对会话。
     ///
     /// 同一 `client_id` 重复请求时**复用**其既有未决会话（而非作废旧会话），
@@ -116,11 +126,15 @@ impl PairingManager {
                     return CreateSessionOutcome::Throttled;
                 }
             }
-            last.insert(client_id.clone(), now);
-            // 防止 last_request_at 随一次性 client_id 无界增长
-            if last.len() > MAX_PENDING_SESSIONS * 4 {
+            // 防止 last_request_at 随一次性 client_id 无界增长。新 ID 在写入前先限流，
+            // 只有清理出空间后才允许进入表。
+            if !last.contains_key(&client_id) && last.len() >= MAX_CLIENT_THROTTLE_ENTRIES {
                 last.retain(|_, t| now.duration_since(*t) < Duration::from_secs(300));
+                if last.len() >= MAX_CLIENT_THROTTLE_ENTRIES {
+                    return CreateSessionOutcome::Throttled;
+                }
             }
+            last.insert(client_id.clone(), now);
         }
 
         let mut lock = self.sessions.write().await;

@@ -27,8 +27,12 @@ pub fn detect_language(text: &str) -> Option<&'static str> {
             }
             // 西里尔字母 (俄语等)
             '\u{0400}'..='\u{04FF}' => cyrillic_count += 1,
-            // 阿拉伯文字
-            '\u{0600}'..='\u{06FF}' => arabic_count += 1,
+            // 阿拉伯文字（仅字母计入，数字/标点不算有效文字）
+            '\u{0600}'..='\u{06FF}' => {
+                if ch.is_alphabetic() {
+                    arabic_count += 1
+                }
+            }
             // 拉丁字母
             'a'..='z' | 'A'..='Z' | '\u{00C0}'..='\u{024F}' => latin_count += 1,
             _ => {}
@@ -214,6 +218,12 @@ mod tests {
     fn test_detect_language_russian_and_arabic() {
         assert_eq!(detect_language("Привет мир"), Some("ru"));
         assert_eq!(detect_language("مرحبا بالعالم"), Some("ar"));
+    }
+
+    #[test]
+    fn test_arabic_indic_digits_are_not_arabic_language() {
+        assert_eq!(detect_language("١٢٣٤٥٦"), None);
+        assert_eq!(detect_language("123456"), None);
     }
 
     #[test]

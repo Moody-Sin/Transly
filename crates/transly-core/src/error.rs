@@ -55,6 +55,31 @@ impl Error {
     }
 }
 
+/// 从引擎错误消息中提取 HTTP 状态码。
+///
+/// 兼容两种常见写法：
+/// - `HTTP 429`
+/// - `DeepL API 批量错误 (429)`
+///
+/// 供错误可重试判定与批量容错（是否逐项降级）共用，避免两处各写一份解析逻辑而漂移。
+pub fn extract_http_status(message: &str) -> Option<u16> {
+    if let Some(pos) = message.find("HTTP ") {
+        let digits: String = message[pos + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(status) = digits.parse::<u16>() {
+            return Some(status);
+        }
+    }
+    let paren = message.rfind('(')?;
+    let digits: String = message[paren + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u16>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +100,14 @@ mod tests {
 
         let err_internal = Error::Internal("unexpected".into());
         assert_eq!(err_internal.kind(), ErrorKind::Internal);
+    }
+
+    #[test]
+    fn test_extract_http_status() {
+        assert_eq!(extract_http_status("上游返回 HTTP 429"), Some(429));
+        assert_eq!(extract_http_status("DeepL API 批量错误 (401)"), Some(401));
+        assert_eq!(extract_http_status("LLM API 响应错误 (503)"), Some(503));
+        assert_eq!(extract_http_status("网络连接超时"), None);
+        assert_eq!(extract_http_status("批量错误"), None);
     }
 }

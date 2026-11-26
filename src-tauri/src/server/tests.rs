@@ -1025,6 +1025,47 @@ async fn test_pairing_manager_reuses_existing_session_for_same_client() {
 }
 
 #[tokio::test]
+async fn test_pair_request_rejects_oversized_browser_hint() {
+    let cache = TranslationCache::in_memory().unwrap();
+    let pool = Arc::new(crate::engine_pool::EnginePool::with_default_engine(
+        Arc::new(crate::engine_pool::testing::StubEngine),
+    ));
+    let app = create_router(
+        Arc::new(RwLock::new("token".to_string())),
+        Arc::new(cache),
+        pool,
+        Arc::new(RwLock::new(Glossary::new())),
+        Arc::new(crate::cache_controller::CacheController::new(true)),
+    );
+    let body = serde_json::json!({
+        "client_id": "client",
+        "browser_hint": "x".repeat(pairing::MAX_BROWSER_HINT_CHARS + 1)
+    });
+    let req = local_builder()
+        .method("POST")
+        .uri("/pair/request")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let response = app.oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn test_pairing_throttle_table_has_hard_cap() {
+    let mgr = pairing::PairingManager::new();
+    // 用大量一次性随机 client_id 灌入，节流表不得无界增长
+    for i in 0..(pairing::MAX_CLIENT_THROTTLE_ENTRIES * 3) {
+        let _ = mgr.create_session(format!("flood-client-{i}"), None).await;
+    }
+    assert!(
+        mgr.throttle_table_len().await <= pairing::MAX_CLIENT_THROTTLE_ENTRIES,
+        "节流表必须受硬上限约束，实际 {} 条",
+        mgr.throttle_table_len().await
+    );
+}
+
+#[tokio::test]
 async fn test_pairing_http_endpoints_roundtrip() {
     let cache = TranslationCache::in_memory().unwrap();
     let pool = Arc::new(crate::engine_pool::EnginePool::with_default_engine(

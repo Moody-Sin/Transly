@@ -620,3 +620,24 @@ fn test_set_glossary_terms_batch_transaction() {
     assert!(all.contains(&("Rust".to_string(), "锈语言".to_string(), true)));
     assert!(all.contains(&("LLM".to_string(), "大语言模型".to_string(), false)));
 }
+
+#[test]
+fn test_l1_cache_lru_evicts_least_recently_used() {
+    let mut l1 = super::L1Cache::new(2);
+    l1.insert("k1".into(), "v1".into());
+    l1.insert("k2".into(), "v2".into());
+
+    // 读取 k1 刷新热度，此时最久未使用的是 k2
+    assert_eq!(l1.get("k1").as_deref(), Some("v1"));
+
+    l1.insert("k3".into(), "v3".into());
+    assert_eq!(l1.get("k1").as_deref(), Some("v1"));
+    assert_eq!(l1.get("k2"), None, "k2 应作为最久未使用条目被淘汰");
+    assert_eq!(l1.get("k3").as_deref(), Some("v3"));
+
+    // remove 后再插入应正常工作
+    l1.remove("k1");
+    l1.insert("k4".into(), "v4".into());
+    assert_eq!(l1.get("k3").as_deref(), Some("v3"));
+    assert_eq!(l1.get("k4").as_deref(), Some("v4"));
+}

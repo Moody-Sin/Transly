@@ -85,6 +85,7 @@ macro_rules! app_command_builder {
             $crate::commands::history::set_clipboard_monitor,
             $crate::commands::history::get_clipboard_monitor,
             $crate::commands::runtime::get_server_status,
+            $crate::commands::runtime::get_pairing_ttl_seconds,
             $crate::commands::shortcuts::get_shortcut_status,
             $crate::commands::settings::get_preferred_replace_engine,
             $crate::commands::settings::save_preferred_replace_engine,

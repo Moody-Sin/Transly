@@ -20,8 +20,9 @@ pub struct CacheEntry {
 }
 
 struct L1Cache {
-    map: std::collections::HashMap<String, String>,
-    order: std::collections::VecDeque<String>,
+    map: std::collections::HashMap<String, (String, u64)>,
+    order: std::collections::VecDeque<(String, u64)>,
+    next_seq: u64,
     capacity: usize,
 }
 
@@ -30,48 +31,72 @@ impl L1Cache {
         Self {
             map: std::collections::HashMap::with_capacity(capacity),
             order: std::collections::VecDeque::with_capacity(capacity),
+            next_seq: 0,
             capacity,
         }
     }
 
-    fn get(&self, key: &str) -> Option<String> {
-        self.map.get(key).cloned()
+    fn bump_seq(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.order.len() > self.capacity.saturating_mul(2).max(16) {
+            self.order
+                .retain(|(k, seq)| self.map.get(k).is_some_and(|(_, cur)| cur == seq));
+        }
+    }
+
+    fn get(&mut self, key: &str) -> Option<String> {
+        let seq = self.bump_seq();
+        let val = {
+            let entry = self.map.get_mut(key)?;
+            entry.1 = seq;
+            entry.0.clone()
+        };
+        self.order.push_back((key.to_string(), seq));
+        self.compact_if_needed();
+        Some(val)
     }
 
     fn insert(&mut self, key: String, val: String) {
-        if let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(key.clone()) {
-            e.insert(val);
-            if let Some(pos) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(pos);
-            }
-            self.order.push_back(key);
+        if self.capacity == 0 {
+            return;
+        }
+        let seq = self.bump_seq();
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.0 = val;
+            entry.1 = seq;
+            self.order.push_back((key, seq));
+            self.compact_if_needed();
             return;
         }
         while self.map.len() >= self.capacity {
-            if let Some(oldest) = self.order.pop_front() {
-                self.map.remove(&oldest);
-            } else {
+            let Some((oldest_key, oldest_seq)) = self.order.pop_front() else {
                 break;
+            };
+            if self
+                .map
+                .get(&oldest_key)
+                .is_some_and(|(_, cur)| *cur == oldest_seq)
+            {
+                self.map.remove(&oldest_key);
             }
         }
-        if self.order.len() > self.capacity * 2 {
-            self.order.retain(|k| self.map.contains_key(k));
-        }
-        self.order.push_back(key.clone());
-        self.map.insert(key, val);
+        self.order.push_back((key.clone(), seq));
+        self.map.insert(key, (val, seq));
+        self.compact_if_needed();
     }
 
     fn remove(&mut self, key: &str) {
-        if self.map.remove(key).is_some() {
-            if let Some(pos) = self.order.iter().position(|k| k == key) {
-                self.order.remove(pos);
-            }
-        }
+        self.map.remove(key);
     }
 
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+        self.next_seq = 0;
     }
 }
 
@@ -276,7 +301,7 @@ impl TranslationCache {
         engine: &str,
     ) -> Result<Option<String>> {
         let key = Self::generate_key(text, source_lang, target_lang, engine);
-        if let Ok(guard) = self.l1.lock() {
+        if let Ok(mut guard) = self.l1.lock() {
             if let Some(hit) = guard.get(&key) {
                 return Ok(Some(hit));
             }
@@ -313,7 +338,7 @@ impl TranslationCache {
         let mut result = std::collections::HashMap::with_capacity(keys.len());
         let mut missing_keys = Vec::new();
 
-        if let Ok(guard) = self.l1.lock() {
+        if let Ok(mut guard) = self.l1.lock() {
             for k in keys {
                 if let Some(val) = guard.get(k) {
                     result.insert(k.clone(), val);

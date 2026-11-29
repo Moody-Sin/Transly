@@ -28,6 +28,144 @@ impl TranslateErrorDto {
     }
 }
 
+struct PreparedTranslation {
+    sl: String,
+    active_engine: Arc<dyn transly_core::TranslateEngine>,
+    cache_enabled: bool,
+    start_gen: u64,
+    preserved: transly_core::PreservedText,
+    glossary_applied_source: String,
+    effective_source: String,
+}
+
+/// 在不破坏 Markdown 代码块与行内代码的前提下，对译文应用术语库后替换。
+fn apply_glossary_preserving_code(glossary: &Glossary, text: &str) -> String {
+    if glossary.is_empty() || text.is_empty() {
+        return text.to_string();
+    }
+    let preserved = transly_core::stash_code_blocks(text);
+    let applied = glossary.apply_to_translation(&preserved.text);
+    transly_core::restore_code_blocks(&applied, &preserved.stash)
+}
+
+async fn prepare_translation_context(
+    text: &str,
+    source_lang: Option<String>,
+    target_lang: &str,
+    engine_name: Option<&str>,
+    pool: &EnginePool,
+    glossary: &RwLock<Glossary>,
+    cache_controller: &crate::cache_controller::CacheController,
+) -> Result<PreparedTranslation, TranslateErrorDto> {
+    let sl = source_lang.unwrap_or_else(|| "auto".to_string());
+
+    // 统一输入参数防线校验：全部走同一个错误构造路径，
+    // 避免手工拼 DTO 与 classify_error 的重试语义漂移
+    transly_core::validate_translation_input(text, &sl, target_lang)
+        .map_err(|e| TranslateErrorDto::from_error(&e))?;
+
+    if let Some(eng) = engine_name {
+        if !transly_core::validate_engine_id(eng) {
+            return Err(TranslateErrorDto::from_error(&Error::Input(format!(
+                "不支持或未知的翻译引擎: {eng}"
+            ))));
+        }
+    }
+
+    let active_engine = if let Some(name) = engine_name {
+        pool.get_engine(name).await
+    } else {
+        pool.default_engine()
+    };
+
+    let (cache_enabled, start_gen) = cache_controller.snapshot();
+
+    // 先 stash 代码块，防止代码字面量被术语库误改；
+    // 再对非代码正文应用术语库，确保源术语在进入引擎和计算缓存 key 前已被替换。
+    let preserved = transly_core::stash_code_blocks(text);
+    let glossary_applied_source = {
+        let g = glossary.read().await;
+        if g.is_empty() {
+            preserved.text.clone()
+        } else {
+            g.apply(&preserved.text)
+        }
+    };
+    let effective_source =
+        transly_core::restore_code_blocks(&glossary_applied_source, &preserved.stash);
+
+    Ok(PreparedTranslation {
+        sl,
+        active_engine,
+        cache_enabled,
+        start_gen,
+        preserved,
+        glossary_applied_source,
+        effective_source,
+    })
+}
+
+async fn lookup_cached_outcome(
+    cache: &Arc<TranslationCache>,
+    glossary: &RwLock<Glossary>,
+    prep: &PreparedTranslation,
+    target_lang: &str,
+) -> Option<TranslateOutcomeDto> {
+    if !prep.cache_enabled {
+        return None;
+    }
+    let cache_ref = Arc::clone(cache);
+    let engine_clone = Arc::clone(&prep.active_engine);
+    let t = prep.effective_source.clone();
+    let s = prep.sl.clone();
+    let tl = target_lang.to_string();
+    let cached_res = tokio::task::spawn_blocking(move || {
+        transly_core::lookup_cache_with_fallback(&cache_ref, engine_clone.as_ref(), &t, &s, &tl)
+    })
+    .await
+    .unwrap_or(None);
+
+    let (cached_text, used_engine) = cached_res?;
+    let g = glossary.read().await;
+    Some(TranslateOutcomeDto {
+        text: apply_glossary_preserving_code(&g, &cached_text),
+        engine: used_engine,
+    })
+}
+
+async fn finalize_translation_outcome(
+    cache: &Arc<TranslationCache>,
+    cache_controller: &Arc<crate::cache_controller::CacheController>,
+    glossary: &RwLock<Glossary>,
+    prep: &PreparedTranslation,
+    target_lang: &str,
+    res: transly_core::TranslationResponse,
+) -> TranslateOutcomeDto {
+    let restored = transly_core::restore_code_blocks(&res.text, &prep.preserved.stash);
+    let cache_target_engine = res.engine.clone();
+    let cache_arc = Arc::clone(cache);
+    let controller = Arc::clone(cache_controller);
+    let effective_source = prep.effective_source.clone();
+    let sl = prep.sl.clone();
+    let tl = target_lang.to_string();
+    crate::cache_controller::write_cache_offloaded(controller, prep.start_gen, move || {
+        cache_arc.set(&effective_source, &restored, &sl, &tl, &cache_target_engine)
+    })
+    .await;
+
+    // 先在未还原代码块占位符的译文上做术语库后替换，再还原代码块，避免误改代码内容
+    let g = glossary.read().await;
+    let applied_body = if g.is_empty() {
+        res.text
+    } else {
+        g.apply_to_translation(&res.text)
+    };
+    TranslateOutcomeDto {
+        text: transly_core::restore_code_blocks(&applied_body, &prep.preserved.stash),
+        engine: res.engine,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 #[specta::specta]
@@ -41,111 +179,39 @@ pub async fn translate(
     glossary: tauri::State<'_, Arc<RwLock<Glossary>>>,
     cache_controller: tauri::State<'_, Arc<crate::cache_controller::CacheController>>,
 ) -> Result<TranslateOutcomeDto, TranslateErrorDto> {
-    let sl = source_lang.unwrap_or_else(|| "auto".to_string());
+    let prep = prepare_translation_context(
+        &text,
+        source_lang,
+        &target_lang,
+        engine_name.as_deref(),
+        pool.inner(),
+        glossary.inner(),
+        cache_controller.inner(),
+    )
+    .await?;
 
-    // 统一输入参数防线校验：全部走同一个错误构造路径，
-    // 避免手工拼 DTO 与 classify_error 的重试语义漂移
-    transly_core::validate_translation_input(&text, &sl, &target_lang)
-        .map_err(|e| TranslateErrorDto::from_error(&e))?;
-
-    if let Some(ref eng) = engine_name {
-        if !transly_core::validate_engine_id(eng) {
-            return Err(TranslateErrorDto::from_error(&Error::Input(format!(
-                "不支持或未知的翻译引擎: {eng}"
-            ))));
-        }
+    if let Some(hit) =
+        lookup_cached_outcome(cache.inner(), glossary.inner(), &prep, &target_lang).await
+    {
+        return Ok(hit);
     }
 
-    // 从全局引擎池中快速复用长连接实例
-    let active_engine = if let Some(ref name) = engine_name {
-        pool.get_engine(name).await
-    } else {
-        pool.default_engine()
-    };
-
-    // 检查缓存状态快照与 generation 版本号
-    let (cache_enabled, start_gen) = cache_controller.snapshot();
-
-    // 0. 提取代码块保护后再应用全局术语库预替换：
-    //    - 先 stash 代码块，防止代码字面量被术语库误改；
-    //    - 再对非代码正文应用术语库，确保外文源术语在进入翻译引擎和计算缓存 key 前
-    //      就已经被替换为目标术语（避免引擎把源术语译成别的词并固化进 SQLite 缓存，
-    //      导致用户后续新增或修改术语时因命中旧缓存而失效）。
-    let preserved = transly_core::stash_code_blocks(&text);
-    let glossary_applied_source = {
-        let g = glossary.read().await;
-        if g.is_empty() {
-            preserved.text.clone()
-        } else {
-            g.apply(&preserved.text)
-        }
-    };
-    let effective_source =
-        transly_core::restore_code_blocks(&glossary_applied_source, &preserved.stash);
-
-    // 1. 若开启缓存，优先查缓存（按已应用源端术语的 effective_source 计算 key）
-    if cache_enabled {
-        let cached_res = {
-            let cache_ref = cache.inner().clone();
-            let engine_clone = active_engine.clone();
-            let t = effective_source.clone();
-            let s = sl.clone();
-            let tl = target_lang.clone();
-            tokio::task::spawn_blocking(move || {
-                transly_core::lookup_cache_with_fallback(
-                    &cache_ref,
-                    engine_clone.as_ref(),
-                    &t,
-                    &s,
-                    &tl,
-                )
-            })
-            .await
-            .unwrap_or(None)
-        };
-
-        if let Some((cached_text, used_engine)) = cached_res {
-            let g = glossary.read().await;
-            let applied = g.apply_to_translation(&cached_text);
-            return Ok(TranslateOutcomeDto {
-                text: applied,
-                engine: used_engine,
-            });
-        }
-    }
-
-    // 2. 缓存未命中或未开启，调用引擎翻译
     let req = TranslationRequest {
-        text: glossary_applied_source,
-        source_lang: sl.clone(),
+        text: prep.glossary_applied_source.clone(),
+        source_lang: prep.sl.clone(),
         target_lang: target_lang.clone(),
     };
 
-    match active_engine.translate(&req).await {
-        Ok(res) => {
-            let restored = transly_core::restore_code_blocks(&res.text, &preserved.stash);
-            // 3. 异步写入缓存（在同步门禁锁内同时验证 generation 版本与开启状态，消除判断与写入之间的竞态）
-            let cache_target_engine = res.engine.clone();
-            let cache_arc = cache.inner().clone();
-            let controller = cache_controller.inner().clone();
-            // 译文在闭包后仍要交给术语库，故入闭包前先克隆一份
-            let restored_for_cache = restored.clone();
-            crate::cache_controller::write_cache_offloaded(controller, start_gen, move || {
-                cache_arc.set(
-                    &effective_source,
-                    &restored_for_cache,
-                    &sl,
-                    &target_lang,
-                    &cache_target_engine,
-                )
-            })
-            .await;
-            let g = glossary.read().await;
-            Ok(TranslateOutcomeDto {
-                text: g.apply_to_translation(&restored),
-                engine: res.engine,
-            })
-        }
+    match prep.active_engine.translate(&req).await {
+        Ok(res) => Ok(finalize_translation_outcome(
+            cache.inner(),
+            cache_controller.inner(),
+            glossary.inner(),
+            &prep,
+            &target_lang,
+            res,
+        )
+        .await),
         Err(e) => Err(TranslateErrorDto::from_error(&e)),
     }
 }
@@ -180,77 +246,27 @@ pub async fn translate_stream(
 ) -> Result<TranslateOutcomeDto, TranslateErrorDto> {
     use tauri::Emitter;
 
-    let sl = source_lang.unwrap_or_else(|| "auto".to_string());
+    let prep = prepare_translation_context(
+        &text,
+        source_lang,
+        &target_lang,
+        engine_name.as_deref(),
+        &deps.pool,
+        &deps.glossary,
+        &deps.cache_controller,
+    )
+    .await?;
 
-    transly_core::validate_translation_input(&text, &sl, &target_lang)
-        .map_err(|e| TranslateErrorDto::from_error(&e))?;
-
-    if let Some(ref eng) = engine_name {
-        if !transly_core::validate_engine_id(eng) {
-            return Err(TranslateErrorDto::from_error(&Error::Input(format!(
-                "不支持或未知的翻译引擎: {eng}"
-            ))));
-        }
+    // 命中缓存时直接由 IPC 返回完整译文，不再重复发送 translate-stream-chunk 事件，
+    // 避免前端在异步事件与 IPC resolve 竞争时将完整译文拼接两次或产生状态闪烁。
+    if let Some(hit) = lookup_cached_outcome(&deps.cache, &deps.glossary, &prep, &target_lang).await
+    {
+        return Ok(hit);
     }
 
-    let active_engine = if let Some(ref name) = engine_name {
-        deps.pool.get_engine(name).await
-    } else {
-        deps.pool.default_engine()
-    };
-
-    let (cache_enabled, start_gen) = deps.cache_controller.snapshot();
-
-    // 0. 先提取代码块保护，再对非代码正文应用全局术语库预替换
-    let preserved = transly_core::stash_code_blocks(&text);
-    let glossary_applied_source = {
-        let g = deps.glossary.read().await;
-        if g.is_empty() {
-            preserved.text.clone()
-        } else {
-            g.apply(&preserved.text)
-        }
-    };
-    let effective_source =
-        transly_core::restore_code_blocks(&glossary_applied_source, &preserved.stash);
-
-    // 1. 若开启缓存，优先查缓存
-    if cache_enabled {
-        let cached_res = {
-            let cache_ref = deps.cache.clone();
-            let engine_clone = active_engine.clone();
-            let t = effective_source.clone();
-            let s = sl.clone();
-            let tl = target_lang.clone();
-            tokio::task::spawn_blocking(move || {
-                transly_core::lookup_cache_with_fallback(
-                    &cache_ref,
-                    engine_clone.as_ref(),
-                    &t,
-                    &s,
-                    &tl,
-                )
-            })
-            .await
-            .unwrap_or(None)
-        };
-
-        if let Some((cached_text, used_engine)) = cached_res {
-            let g = deps.glossary.read().await;
-            let applied = g.apply_to_translation(&cached_text);
-            // 命中缓存时直接由 IPC 返回完整译文，不再重复发送 translate-stream-chunk 事件，
-            // 避免前端在异步事件与 IPC resolve 竞争时将完整译文拼接两次或产生状态闪烁。
-            return Ok(TranslateOutcomeDto {
-                text: applied,
-                engine: used_engine,
-            });
-        }
-    }
-
-    // 2. 缓存未命中或未开启，调用流式引擎翻译
     let req = TranslationRequest {
-        text: glossary_applied_source,
-        source_lang: sl.clone(),
+        text: prep.glossary_applied_source.clone(),
+        source_lang: prep.sl.clone(),
         target_lang: target_lang.clone(),
     };
 
@@ -278,7 +294,7 @@ pub async fn translate_stream(
         map.insert(registry_key.clone(), cancel_tx);
     }
 
-    let stream_fut = active_engine.translate_stream(&req, on_chunk);
+    let stream_fut = prep.active_engine.translate_stream(&req, on_chunk);
 
     // 取消信号：只有「用户主动取消」（`Ok(())`）才算数。
     //
@@ -314,29 +330,15 @@ pub async fn translate_stream(
     };
 
     match res {
-        Ok(res) => {
-            let restored = transly_core::restore_code_blocks(&res.text, &preserved.stash);
-            let cache_target_engine = res.engine.clone();
-            let cache_arc = Arc::clone(&deps.cache);
-            let controller = Arc::clone(&deps.cache_controller);
-            // 译文在闭包后仍要交给术语库，故入闭包前先克隆一份
-            let restored_for_cache = restored.clone();
-            crate::cache_controller::write_cache_offloaded(controller, start_gen, move || {
-                cache_arc.set(
-                    &effective_source,
-                    &restored_for_cache,
-                    &sl,
-                    &target_lang,
-                    &cache_target_engine,
-                )
-            })
-            .await;
-            let g = deps.glossary.read().await;
-            Ok(TranslateOutcomeDto {
-                text: g.apply_to_translation(&restored),
-                engine: res.engine,
-            })
-        }
+        Ok(res) => Ok(finalize_translation_outcome(
+            &deps.cache,
+            &deps.cache_controller,
+            &deps.glossary,
+            &prep,
+            &target_lang,
+            res,
+        )
+        .await),
         Err(e) => Err(TranslateErrorDto::from_error(&e)),
     }
 }
@@ -399,4 +401,22 @@ pub async fn get_engine_capabilities(
         requires_api_key: caps.requires_api_key,
         supports_streaming: caps.supports_streaming,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_glossary_preserving_code;
+    use transly_core::Glossary;
+
+    #[test]
+    fn test_apply_glossary_preserving_code_skips_inline_and_fenced_code() {
+        let mut glossary = Glossary::new();
+        glossary.insert_with_options("api", "接口", false);
+
+        let text = "Call api via `api.fetch()`:\n```ts\nconst api = 1;\n```";
+        let out = apply_glossary_preserving_code(&glossary, text);
+
+        assert!(out.starts_with("Call 接口 via `api.fetch()`:"));
+        assert!(out.contains("const api = 1;"));
+    }
 }

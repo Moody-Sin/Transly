@@ -187,3 +187,10 @@ impl ServerStatusSlot {
 pub fn get_server_status(slot: tauri::State<'_, Arc<ServerStatusSlot>>) -> ServerStatus {
     slot.get()
 }
+
+/// 返回后端权威配对会话有效期（秒），避免前端双边硬编码。
+#[tauri::command]
+#[specta::specta]
+pub fn get_pairing_ttl_seconds() -> u32 {
+    crate::server::pairing::PAIRING_SESSION_TTL_SECS as u32
+}

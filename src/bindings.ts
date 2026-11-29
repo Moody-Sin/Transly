@@ -54,6 +54,8 @@ export const commands = {
 	setClipboardMonitor: (enabled: boolean) => typedError<null, string>(__TAURI_INVOKE("set_clipboard_monitor", { enabled })),
 	getClipboardMonitor: () => __TAURI_INVOKE<boolean>("get_clipboard_monitor"),
 	getServerStatus: () => __TAURI_INVOKE<ServerStatus>("get_server_status"),
+	/**  返回后端权威配对会话有效期（秒），避免前端双边硬编码。 */
+	getPairingTtlSeconds: () => __TAURI_INVOKE<number>("get_pairing_ttl_seconds"),
 	getShortcutStatus: () => __TAURI_INVOKE<ShortcutStatusDto>("get_shortcut_status"),
 	getPreferredReplaceEngine: () => typedError<string, string>(__TAURI_INVOKE("get_preferred_replace_engine")),
 	savePreferredReplaceEngine: (engine: string) => typedError<null, string>(__TAURI_INVOKE("save_preferred_replace_engine", { engine })),

@@ -13,7 +13,6 @@ test('detectDocumentFormat: 根据扩展名识别合法格式', () => {
   assert.equal(detectDocumentFormat('INDEX.HTML'), 'html')
   assert.equal(detectDocumentFormat('about.htm'), 'html')
 
-  // 非法或未支持格式
   assert.equal(detectDocumentFormat('image.png'), null)
   assert.equal(detectDocumentFormat('script.js'), null)
   assert.equal(detectDocumentFormat('archive.tar.gz'), null)

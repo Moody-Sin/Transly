@@ -12,8 +12,6 @@
 - 统一文档与截图翻译的缓存写入门禁，避免在途任务恢复已清空的历史。
 - 阻止旧配置创建的引擎在配置失效后重新入池，并按端点隔离 LLM 翻译缓存。
 - 修正文档翻译全量失败、TXT 超长段落、HTML 导出、离开页面后的任务取消与键盘上传。
-
-### 修复
 - **测试环境鲁棒性与 OCR 点阵字模兼容 (`src-tauri/tests/ocr_e2e.rs`)**：将端到端测试内的合成点阵字模升级为标准 7x9 格式并优化字符间距，解决在现代 Tesseract 5.x（结合多语言 `chi_sim+eng` 引擎）下 5x7 点阵字体因细微粘连导致置信度偏低（< 50%）被 `MIN_BLOCK_CONFIDENCE` 过滤的偶发断言失败问题，全平台单测与集成测试通过率达到 100%。
 - **全库换行符规范化与锁定 (`.gitattributes`)**：配置 Git 属性文件声明 `* text=auto eol=lf`，彻底消除跨平台或不同文本编辑器意外转换 CRLF 带来的全库伪差异污染隐患。
 - **切批漏掉「单条上限」维度 (`engine/mod.rs`, `batchPlan.ts`)**：`maxItemChars` 此前被声明、被 `/health` 下发、被写进 fallback，却从未参与切批判断。一条 20000 字的项既不超项数（30）也不超字符总量（50000），会被安进含 29 条正常段落的批次；服务端因单项超限整批返回 413，29 条合法段落一起失败。现在两端（Rust `plan_batch_ranges` 与 TS `planBatchRanges`）都让超单条上限的项严格独占一个区间。
@@ -26,6 +24,10 @@
 - **历史删除二次确认 (`HistoryPanel.tsx`)**：垃圾桶按钮紧邻「朗读」，一次误点即永久删除且无撤销。改为行内二次确认（确认/取消双按钮，超时自动回退），并补 `aria-label`。
 - **`typedError` 消除 `any` 逃逸 (`lib.rs`, `export_bindings.rs`)**：specta 模板把 catch 分支写成 `error: e as any`，让 `status === "error"` 下的 error 变成 any，糊掉前后端共享的错误分类契约。改为生成后统一改写为 `as E`：语义等价，类型回到调用方声明的错误类型。
 - **模块拆分**：`commands/mod.rs` 按领域拆为 `translation`/`history`/`runtime`/`settings`/`shortcuts`/`document`/`updater`，`cache.rs` 拆为 `cache/{mod,export,tests}.rs`，`engine/offline.rs` 拆为 `engine/offline/{mod,lexicon,model}.rs`。
+
+### 重构
+- **全仓库注释按「只写约束」标准收敛**：删除描述下一行操作、重复命名、变更历史（回归叙述、旧实现对比、PR 号）、跨文件指引、装饰横幅与被注释代码等噪音；仅保留外部平台与 OS 行为（DWM 合成延迟、X11 坐标范围、macOS Retina 缩放、SQLite WAL 盐值、Chrome MV3 休眠、tesseract TSV 列序、Vite 经典脚本限制）、安全不变式（DNS Rebinding Host 校验、Bearer Token 恒定时间比较、`textContent` 禁用 `innerHTML`）、归属声明（Howard Hinnant 算法、Pandoc 规范）与 `unsafe` 的 `SAFETY` 说明。注释总量由数千条降至 266 条，代码语义零变更。
+- **重新生成 `src/bindings.ts`**：Rust doc comment 会原样导出到 TypeScript 绑定，注释收敛后必须同步重新生成，否则 CI 的 `git diff --exit-code` 门禁失败。
 
 ## [0.6.0] - 2026-10-20
 

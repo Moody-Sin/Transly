@@ -8,11 +8,6 @@ import {
   DOCUMENT_FRAGMENT_NODE,
 } from './domTraversal.ts'
 
-/**
- * 轻量 mock DOM：只实现遍历函数真正用到的那几个成员。
- * 目的是在无浏览器环境下验证「是否下探 open shadow root」这一行为，
- * 而不是去模拟完整 DOM 语义。
- */
 class MockText {
   nodeType = TEXT_NODE
   nodeValue: string
@@ -61,7 +56,6 @@ class MockElement {
     return root
   }
 
-  /** 模拟浏览器语义：`querySelectorAll('*')` 不跨 shadow 边界 */
   querySelectorAll(selector: string): MockElement[] {
     if (selector !== '*') return []
     const out: MockElement[] = []
@@ -163,7 +157,6 @@ test('iterateElementsDeep 对非元素起点安全返回空', () => {
 })
 
 test('还原语义：shadow 内已翻译节点能被完整还原，且父标记被清除', () => {
-  // 模拟一次整页翻译后的真实状态
   const body = new MockElement('', 'body')
   const lightText = new MockText('译文-light')
   const p = body.append(new MockElement('', 'p'))
@@ -178,7 +171,6 @@ test('还原语义：shadow 内已翻译节点能被完整还原，且父标记�
   shadowP.append(shadowText)
   shadowP.setAttribute('data-transly-has-translation')
 
-  // 以 restoreOriginalText 的核心逻辑复演（与 content/index.ts 中一致的三步）
   const originalTextMap = new WeakMap<object, string>()
   originalTextMap.set(lightText, '原文-light')
   originalTextMap.set(shadowText, '原文-shadow')

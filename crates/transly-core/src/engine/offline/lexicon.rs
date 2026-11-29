@@ -1,8 +1,3 @@
-//! 内置离线词库与短语映射表
-//!
-//! 在完全断网无模型依赖的环境下，提供极速、确定性、高精度的常用词汇、短语、
-//! 软件开发与计算机专业术语、标点符号及日常会话双向翻译。
-
 use aho_corasick::{AhoCorasick, MatchKind};
 use std::sync::LazyLock;
 
@@ -16,9 +11,7 @@ struct DictionaryEntry {
     zh: &'static str,
 }
 
-/// 权威内置离线词条清单（覆盖计算机、开发、常用会话、界面交互与通用词汇）
 static ENTRIES: &[DictionaryEntry] = &[
-    // 计算机核心与软件工程术语 (短语优先排在前面)
     DictionaryEntry {
         en: "artificial intelligence",
         zh: "人工智能",
@@ -119,7 +112,6 @@ static ENTRIES: &[DictionaryEntry] = &[
         en: "unauthorized",
         zh: "未授权",
     },
-    // 常用会话与礼貌用语
     DictionaryEntry {
         en: "good morning",
         zh: "早上好",
@@ -202,7 +194,6 @@ static ENTRIES: &[DictionaryEntry] = &[
         en: "okay",
         zh: "好的",
     },
-    // 常用操作与动作 (动词与名词)
     DictionaryEntry {
         en: "translation",
         zh: "翻译",
@@ -625,12 +616,10 @@ static ZH_TO_EN_MATCHER: LazyLock<CompiledMatcher> = LazyLock::new(|| {
     CompiledMatcher { ac, targets }
 });
 
-/// 获取内置词典词条总数
 pub fn get_lexicon_entries_count() -> u32 {
     ENTRIES.len() as u32
 }
 
-/// 执行离线英译中
 pub fn translate_en_to_zh(input: &str) -> String {
     let matcher = &*EN_TO_ZH_MATCHER;
     let mut out = String::with_capacity(input.len());
@@ -642,7 +631,6 @@ pub fn translate_en_to_zh(input: &str) -> String {
         let pattern_idx = mat.pattern().as_usize();
         let target = matcher.targets[pattern_idx];
 
-        // 西文词边界验证：避免 cat 误匹配到 concatenate 或 scatter 中
         let is_left_ok = if start == 0 {
             true
         } else {
@@ -661,7 +649,6 @@ pub fn translate_en_to_zh(input: &str) -> String {
             continue;
         }
 
-        // 追加未匹配的前缀文本并做标点转换
         let preceding = &input[last_idx..start];
         convert_en_punctuation(preceding, &mut out);
 
@@ -669,7 +656,6 @@ pub fn translate_en_to_zh(input: &str) -> String {
         last_idx = end;
     }
 
-    // 追加尾部剩余文本
     if last_idx < input.len() {
         convert_en_punctuation(&input[last_idx..], &mut out);
     }
@@ -677,7 +663,6 @@ pub fn translate_en_to_zh(input: &str) -> String {
     out
 }
 
-/// 执行离线中译英
 pub fn translate_zh_to_en(input: &str) -> String {
     let matcher = &*ZH_TO_EN_MATCHER;
     let mut out = String::with_capacity(input.len() * 2);
@@ -692,7 +677,6 @@ pub fn translate_zh_to_en(input: &str) -> String {
         let preceding = &input[last_idx..start];
         convert_zh_punctuation(preceding, &mut out);
 
-        // 中译英在词与词之间增加空格
         if !out.is_empty() && !out.ends_with(' ') && !out.ends_with('\n') {
             out.push(' ');
         }
@@ -751,7 +735,6 @@ mod tests {
 
     #[test]
     fn test_lexicon_en_word_boundaries_protect_partial_matches() {
-        // "cat" 不应误匹配 "concatenate"
         let res = translate_en_to_zh("Please save file and cancel.");
         assert_eq!(res, "请 保存 文件 and 取消。");
     }

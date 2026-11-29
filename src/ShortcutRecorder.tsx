@@ -28,15 +28,13 @@ export default function ShortcutRecorder({ value, onChange, onSave, t }: Shortcu
 
       const normalized = normalizeKey(e)
       if (normalized) {
-        // 只拦截已识别为组合键的事件：此前在识别之前就无条件 preventDefault，
-        // 会把录制期间的复制 / 粘贴 / 全选一并吞掉。
+        // 仅拦截已识别的组合键，避免录制期间吞掉复制 / 粘贴 / 全选
         e.preventDefault()
         e.stopPropagation()
         onChange(normalized)
         setRecording(false)
         setCurrentRecordingKeys('')
       } else {
-        // 纯修饰键或无法归一化的按键：只更新提示，不碰浏览器默认行为
         setCurrentRecordingKeys(formatModifiers(e))
       }
     }
@@ -44,7 +42,6 @@ export default function ShortcutRecorder({ value, onChange, onSave, t }: Shortcu
     window.addEventListener('keydown', handleKeyDown, true)
 
     const handleKeyUp = (e: KeyboardEvent) => {
-      // 实时检测修饰键释放：当全部修饰键被松开时，及时清空提示，杜绝视觉残留
       if (!e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
         setCurrentRecordingKeys('')
       } else {
@@ -75,7 +72,6 @@ export default function ShortcutRecorder({ value, onChange, onSave, t }: Shortcu
           aria-label={t.settings.shortcutRecorderAria}
           onClick={() => setRecording(true)}
           onKeyDown={(e) => {
-            // 键盘可达性：Tab 用户可通过 Enter / 空格进入录制态
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
               setRecording(true)

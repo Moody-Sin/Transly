@@ -15,9 +15,6 @@ export function normalizeTranslationMode(raw: unknown): TranslationMode {
   return raw === 'bilingual' ? 'bilingual' : 'replace'
 }
 
-/**
- * 规范化站点规则，无缝向后兼容历史的 'auto' 字符串标记。
- */
 export function normalizeSiteRule(raw: RawSiteRule): SiteRuleConfig {
   if (!raw) {
     return { auto: false, disableInputAssistant: false }
@@ -43,12 +40,6 @@ export function normalizeSiteRule(raw: RawSiteRule): SiteRuleConfig {
   return { auto: false, disableInputAssistant: false }
 }
 
-/**
- * 安全检测元素是否命中了自定义排除选择器。
- *
- * 具备防爆保护：若用户输入了语法非法的 CSS 选择器，返回 false 放行，
- * 绝不因选择器语法错误抛出异常阻断整页翻译流程。
- */
 export function isElementExcludedBySelector(element: Element, selectors?: string): boolean {
   if (!selectors || !selectors.trim()) {
     return false

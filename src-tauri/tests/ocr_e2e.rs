@@ -1,16 +1,9 @@
-//! 端到端验证：造一张**已知布局**的图，断言 OCR 块的坐标落在正确象限。
-//!
-//! 这是唯一能捕获「坐标轴搞反」「y 翻转漏做」「归一化分母用错」的测试——
-//! 纯坐标单测覆盖不到「引擎返回的像素框」这一段真实链路。
-//!
-//! 仅在 Linux（tesseract）上运行；Windows/macOS 走系统 API，
-//! 且无法保证 CI 机器装了语言包，故用 cfg 限定。
+//! 仅在 Linux（tesseract）上运行；Windows/macOS 依赖系统 API 且 CI 未必预装语言包。
 
 #![cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 
 use image::{Rgba, RgbaImage};
 
-/// 用内置 7x9 点阵字体画文字，避免依赖系统字体与外部工具。
 fn draw_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32) {
     let glyph = |c: char| -> [&'static str; 9] {
         match c {
@@ -82,7 +75,6 @@ fn draw_text(img: &mut RgbaImage, x: u32, y: u32, text: &str, scale: u32) {
 
 #[test]
 fn test_recognize_blocks_places_text_in_correct_quadrants() {
-    // 1000x600 白底图，左上角 "HELLO"、右下角 "WORLD"
     let mut img = RgbaImage::from_pixel(1000, 600, Rgba([255, 255, 255, 255]));
     draw_text(&mut img, 40, 40, "HELLO", 3);
     draw_text(&mut img, 640, 440, "WORLD", 3);
@@ -114,8 +106,6 @@ fn test_recognize_blocks_places_text_in_correct_quadrants() {
         lower.y
     );
 
-    // 相对位置必须正确：右下块同时位于左上块的右侧与下方。
-    // 这一条能捕获「y 轴未翻转」——那会让两块的 y 关系倒置。
     assert!(
         lower.x > upper.x && lower.y > upper.y,
         "右下块必须同时位于左上块的右侧与下方（实际 upper=({},{}), lower=({},{})）",
@@ -126,12 +116,8 @@ fn test_recognize_blocks_places_text_in_correct_quadrants() {
     );
 }
 
-/// 关键回归：**同一水平线上的多栏排版不得横向合并成单块**。
-///
-/// 若聚合只看垂直容差而忽略水平间距，两栏的首行会被捏成一行。
 #[test]
 fn test_recognize_blocks_splits_horizontal_columns() {
-    // 1000x300 白底图，左侧 "HELLO" (x=40, y=40)，右侧 "WORLD" (x=600, y=40)
     let mut img = RgbaImage::from_pixel(1000, 300, Rgba([255, 255, 255, 255]));
     draw_text(&mut img, 40, 40, "HELLO", 3);
     draw_text(&mut img, 600, 40, "WORLD", 3);
@@ -156,20 +142,13 @@ fn test_recognize_blocks_splits_horizontal_columns() {
     assert!(left.x < 0.3 && right.x > 0.5);
 }
 
-/// 关键回归：**裁剪后必须把块坐标映射回整图**。
-///
-/// 这是 [`src_tauri::overlay::recognize_in_region`] 的核心不变量。
-/// 漏掉 `map_from_subrect` 时，所有块会挤在选区左上角——而只测
-/// `recognize_blocks`（不裁剪）的用例**完全覆盖不到**这一段。
 #[test]
 fn test_recognize_in_region_maps_crop_coords_back_to_full_image() {
     use transly_core::NormRect;
 
-    // 整图 1000x600，只在**右下角**区域画字。
     let mut img = RgbaImage::from_pixel(1000, 600, Rgba([255, 255, 255, 255]));
     draw_text(&mut img, 700, 480, "WORLD", 3);
 
-    // 选区恰好框住那块字（归一化：x 0.65~0.95, y 0.75~0.95）。
     let region = NormRect::new(0.65, 0.75, 0.30, 0.20);
 
     let blocks =
@@ -178,15 +157,12 @@ fn test_recognize_in_region_maps_crop_coords_back_to_full_image() {
     assert!(!blocks.is_empty(), "应识别出至少一个块");
 
     for b in &blocks {
-        // 不做映射时，块的 x/y 会是「裁剪图内的相对值」（接近 0），
-        // 于是这里必然失败——这正是本用例要钉住的行为。
         assert!(
             b.x >= 0.6 && b.y >= 0.7,
             "块必须被映射回整图右下角，实际 x={} y={}（漏了 map_from_subrect）",
             b.x,
             b.y
         );
-        // 且必须落在选区范围内（允许 OCR 框略溢出边界）
         assert!(
             b.x <= region.x + region.w + 0.05 && b.y <= region.y + region.h + 0.05,
             "块不应大幅溢出选区，实际 x={} y={}",

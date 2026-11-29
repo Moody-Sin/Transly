@@ -25,7 +25,6 @@ async function getAvailablePort(defaultPort = DEFAULT_SERVER_PORT) {
   if (await isPortAvailable(defaultPort)) {
     return defaultPort
   }
-  // 端口冲突时（例如本地已有 Transly 桌面端实例运行），动态申请一个空闲端口
   return new Promise((resolve, reject) => {
     const server = net.createServer()
     server.listen(0, '127.0.0.1', () => {
@@ -81,10 +80,7 @@ const TEST_PAGE_HTML = `<!DOCTYPE html>
 </body>
 </html>`
 
-// 尝试启动真实 Rust 本地服务（target/debug/transly_test_server）
 function startRustServer(serverPort) {
-  // Windows 产物带 .exe 后缀，Linux/macOS 无后缀；
-  // 同时兼容工作区根 target/ 与 src-tauri/target/ 两种产物目录布局。
   const binName = process.platform === 'win32' ? 'transly_test_server.exe' : 'transly_test_server'
   const candidates = [
     path.resolve('target/debug', binName),
@@ -135,7 +131,6 @@ function startRustServer(serverPort) {
   })
 }
 
-// 降级用 Mock 服务器（当未编译 Rust 测试二进制时启用）
 function startMockServer(serverPort) {
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
@@ -248,10 +243,6 @@ async function runTests() {
   let rustProcess = await startRustServer(targetPort)
   let mockServer = null
 
-  // 降级到 Mock 桩时，用例断言与真实服务一致，但覆盖不到真实 Rust 服务的
-  // 鉴权、CORS 与切批校验；此时结尾横幅必须如实标注，否则「真实环境 E2E 通过」
-  // 会在 Rust 服务启动失败时变成假绿。CI 在跑本脚本前已先编译 transly_test_server，
-  // 故 CI 中若落到 Mock 分支即意味着真实服务未能拉起，应引起注意。
   const backendLabel = rustProcess ? '真实环境' : 'Mock 桩降级'
 
   if (rustProcess) {
@@ -264,12 +255,7 @@ async function runTests() {
 
   fs.mkdirSync(USER_DATA_DIR, { recursive: true })
 
-  // 尝试启动 Chromium 浏览器并挂载已解压的 Transly MV3 插件。
-  // 关键：Chrome 137+ 起品牌版 Google Chrome 彻底禁用 --load-extension 开关，
-  // 而 Linux runner 预装了 /usr/bin/google-chrome，若优先命中它会导致扩展
-  // 根本未加载、waitForEvent('serviceworker') 必然超时。
-  // 因此必须优先使用 Playwright 自带的 Chromium（Chrome for Testing），
-  // 它 100% 支持 --load-extension；系统浏览器仅作为最后兜底。
+  // Chrome 137+ 品牌版彻底禁用 --load-extension，须优先使用 Playwright 自带 Chromium
   const channels =
     process.platform === 'win32'
       ? [{ channel: 'chromium' }, {}, { channel: 'msedge' }, { channel: 'chrome' }]
@@ -291,8 +277,6 @@ async function runTests() {
           '--disable-setuid-sandbox',
         ],
       })
-      // 立即验证扩展 Service Worker 是否真的起来了：
-      // 未起来的信道（如品牌版 Chrome 忽略 --load-extension）直接关掉换下一个。
       sw =
         candidateContext.serviceWorkers()[0] ||
         (await candidateContext.waitForEvent('serviceworker', { timeout: 10000 }))
@@ -305,7 +289,6 @@ async function runTests() {
       if (candidateContext) {
         await candidateContext.close().catch(() => {})
       }
-      // 尝试下一个可用浏览器信道
     }
   }
 
@@ -314,9 +297,6 @@ async function runTests() {
   console.log('[E2E] 成功启动包含 Transly 浏览器扩展的无头 Chromium 实例')
 
   try {
-    // 1. 等待 Background Service Worker 启动并预置测试 Token（握手阶段已完成就绪判定）
-
-    // 在扩展存储中预先配置已配对有效的 Bearer Token 与默认偏好及测试端口
     await sw.evaluate(
       async ({ token, port }) => {
         await chrome.storage.local.set({
@@ -331,14 +311,11 @@ async function runTests() {
     )
     console.log('✔ [用例 0] 浏览器扩展后台 Service Worker 就绪并预设配对凭据与端口')
 
-    // 2. 打开被测页面（由真实的 Rust 本地服务托管）
     const page = await context.newPage()
     page.on('console', (msg) => console.log('[PAGE CONSOLE]', msg.text()))
     page.on('pageerror', (err) => console.log('[PAGE ERROR]', err.message))
     await page.goto(`http://127.0.0.1:${targetPort}/test-page.html`, { waitUntil: 'networkidle' })
 
-    // 注入嵌套行内标签段落：<p> 的一级子元素是 <strong>/<em>，深层才是 <a>/<span>。
-    // 回归点：旧实现只检查一级子元素、只遍历一级文本节点，该段落的深层文本会被整段漏翻。
     await page.evaluate(() => {
       const p = document.createElement('p')
       p.id = 'nested-inline-para'
@@ -347,13 +324,11 @@ async function runTests() {
       document.body.appendChild(p)
     })
 
-    // 验证初始原文状态
     const initialSimple = await page.locator('#simple-para').innerText()
     assert.match(initialSimple, /^Hello World/)
     const initialRich = await page.locator('#rich-para').innerText()
     assert.match(initialRich, /^Please visit/)
 
-    // 3. 执行【整页翻译 (仅译文模式)】
     console.log('[E2E] 正在注入 Content Script 并触发整页沉浸式仅译文翻译...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -371,7 +346,6 @@ async function runTests() {
       }
     })
 
-    // 等待翻译完成（DOM 内容被原地替换）
     await page.waitForFunction(
       () => {
         const el = document.getElementById('simple-para')
@@ -381,7 +355,6 @@ async function runTests() {
       { timeout: 8000 },
     )
 
-    // 断言 1: 普通段落被原地替换为译文
     const translatedSimple = await page.locator('#simple-para').innerText()
     assert(
       translatedSimple.includes('[E2E译文]'),
@@ -389,7 +362,6 @@ async function runTests() {
     )
     console.log('✔ [用例 1] 真实 DOM 文本节点仅译文原地替换成功')
 
-    // 断言 2: 行内标签富文本段落保真性
     const linkHref = await page.locator('#rich-link').getAttribute('href')
     assert.equal(linkHref, 'https://example.com/target', '<a> 标签 href 属性必须完全保真')
     const richHtml = await page.locator('#rich-para').innerHTML()
@@ -401,7 +373,6 @@ async function runTests() {
     )
     console.log('✔ [用例 2] 包含 <a>、<strong> 的富文本段落占位与标签保真回填成功')
 
-    // 断言 3: 代码块与 notranslate 严格排除未被翻译
     const codeText = await page.locator('#ignored-code').innerText()
     assert.equal(codeText, 'const apiKey = "do-not-translate-code";', 'code 标签内容不得被翻译')
     const noTransText = await page.locator('#ignored-notranslate').innerText()
@@ -412,7 +383,6 @@ async function runTests() {
     )
     console.log('✔ [用例 3] code 与 notranslate 区域严格排除未受污染')
 
-    // 断言 3.5: 嵌套行内标签段落（<strong><a>、<em><span>）深层文本必须被聚合翻译
     const nestedHtml = await page.locator('#nested-inline-para').innerHTML()
     assert(
       nestedHtml.includes('请访问') && nestedHtml.includes('示例官方站点'),
@@ -430,7 +400,6 @@ async function runTests() {
     assert.equal(nestedHref, 'https://example.com/nested', '嵌套 <a> 的 href 必须完全保真')
     console.log('✔ [用例 3.5] 嵌套行内标签（<strong><a> / <em><span>）深层文本聚合翻译成功')
 
-    // 断言 4: 开放模式 Shadow DOM 穿透翻译
     const shadowTranslated = await page.evaluate(() => {
       const host = document.getElementById('shadow-host')
       const inner = host?.shadowRoot?.getElementById('shadow-para')
@@ -442,7 +411,6 @@ async function runTests() {
     )
     console.log('✔ [用例 4] 现代 Web Components 开放 Shadow DOM 穿透翻译成功')
 
-    // 4. 执行【还原原文 (RESTORE)】
     console.log('[E2E] 正在触发还原仅译文...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -453,14 +421,12 @@ async function runTests() {
       }
     })
 
-    // 等待原文恢复
     await page.waitForFunction(() => {
       const el = document.getElementById('simple-para')
       return el && el.textContent && el.textContent.startsWith('Hello World')
     })
     console.log('✔ [用例 5] 仅译文模式一键还原成功：文本 100% 恢复为原文')
 
-    // 5. 执行【双语对照模式】
     console.log('[E2E] 正在触发整页双语对照模式翻译...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -474,13 +440,11 @@ async function runTests() {
       }
     })
 
-    // 等待双语译文节点生成
     await page.waitForSelector('.transly-bilingual-trans', { timeout: 8000 })
     const bilingualCount = await page.locator('.transly-bilingual-trans').count()
     assert(bilingualCount > 0, '双语模式下必须生成带样式隔离的兄弟译文节点')
     console.log(`✔ [用例 6] 双语对照模式成功生成 ${bilingualCount} 个兄弟译文节点`)
 
-    // 6. 执行【双语模式还原原文】
     console.log('[E2E] 正在触发还原双语对照页面...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -491,7 +455,6 @@ async function runTests() {
       }
     })
 
-    // 等待双语节点被彻底清除且原文恢复
     await page.waitForFunction(() => {
       return document.querySelectorAll('.transly-bilingual-trans').length === 0
     })
@@ -502,7 +465,6 @@ async function runTests() {
     )
     console.log('✔ [用例 7] 双语模式一键还原成功：兄弟译文节点彻底清除且原文保持完整')
 
-    // 7. 测试【输入框原地翻译替换】
     console.log('[E2E] 正在触发输入框原地翻译替换...')
     await page.focus('#test-textarea')
     await sw.evaluate(async () => {
@@ -544,7 +506,6 @@ async function runTests() {
     )
     console.log('✔ [用例 8] 网页 textarea 输入框原地翻译替换成功')
 
-    // 8. 测试【自定义站点排除选择器】
     console.log('[E2E] 正在测试站点级自定义排除选择器...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })

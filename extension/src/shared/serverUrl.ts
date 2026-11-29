@@ -1,10 +1,6 @@
 export const DEFAULT_LOCAL_SERVER_URL = 'http://127.0.0.1:39281'
 
-/**
- * 校验并归一化本地桌面端服务 URL。
- * 严格限制仅允许回环地址（127.0.0.1、localhost、[::1]）以及 http 协议。
- * 任何远程/非回环地址一律拒绝并回退到默认地址，防止 Token 外泄。
- */
+// 安全不变性：仅允许本地回环 HTTP 地址，防止 Bearer Token 外泄至远程主机
 export function normalizeLoopbackServerUrl(urlStr: string | null | undefined): string | null {
   if (!urlStr || typeof urlStr !== 'string') return null
   const trimmed = urlStr.trim()
@@ -17,7 +13,6 @@ export function normalizeLoopbackServerUrl(urlStr: string | null | undefined): s
     }
 
     const host = parsed.hostname.toLowerCase()
-    // 仅允许本地回环主机名
     if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') {
       return null
     }
@@ -29,9 +24,6 @@ export function normalizeLoopbackServerUrl(urlStr: string | null | undefined): s
   }
 }
 
-/**
- * 校验端口号是否在合法非特权/自定义范围内（1-65535）
- */
 export function normalizeServerPort(port: unknown): number | null {
   if (typeof port === 'number' && Number.isInteger(port) && port >= 1 && port <= 65535) {
     return port

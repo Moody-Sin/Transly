@@ -1,8 +1,3 @@
-//! HTML 网页文档解析与重构
-//!
-//! 提取 HTML 标签外部的正文文本节点进行翻译，
-//! 严格保留所有标签名、属性（class/id/href）、注释以及 script/style 内容。
-
 use super::ParsedDocument;
 
 enum HtmlSegment {
@@ -41,7 +36,6 @@ fn decode_entities(text: &str) -> String {
     decoded
 }
 
-/// 只提取正文，并保留原始标签、属性、注释和原始文本元素。
 pub fn parse_html(content: &str) -> ParsedDocument {
     let content = content.to_owned();
     let mut chunks = Vec::new();
@@ -105,7 +99,6 @@ pub fn parse_html(content: &str) -> ParsedDocument {
                 raw_tag.is_some(),
             );
         }
-        // 由同一闭包记录原始区间，保持标记与正文的顺序。
         push_text(&content[start..end], start..end, true);
         raw_tag = if tail.starts_with('/') {
             None

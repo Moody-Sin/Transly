@@ -8,7 +8,6 @@ const LIMITS: BatchLimits = {
   maxItemChars: 10_000,
 }
 
-/** 复算每个区间的字符总量，供断言复用（口径须与服务端一致：码点数） */
 function totalOf(texts: string[], start: number, end: number): number {
   let sum = 0
   for (let i = start; i < end; i += 1) sum += countChars(texts[i])
@@ -16,15 +15,11 @@ function totalOf(texts: string[], start: number, end: number): number {
 }
 
 test('countChars 按码点计数，与 Rust 的 chars().count() 口径一致', () => {
-  // ASCII：一个 code point
   assert.equal(countChars('hello'), 5)
-  // 中文：一个 code point = 一个 UTF-16 code unit
   assert.equal(countChars('机器学习'), 4)
-  // emoji：占 2 个 UTF-16 code unit，但只有 1 个码点
   assert.equal('😀'.length, 2)
   assert.equal(countChars('😀'), 1)
   assert.equal(countChars('😀😀😀'), 3)
-  // 星平面字符（如 𠀀）同样只算 1
   assert.equal('𠀀'.length, 2)
   assert.equal(countChars('𠀀'), 1)
   assert.equal(countChars(''), 0)
@@ -32,7 +27,6 @@ test('countChars 按码点计数，与 Rust 的 chars().count() 口径一致', (
 
 test('码点口径下长 emoji 文本不会被误判超长（回归：6000 个 emoji 曾被前端拒绝）', () => {
   const emoji = '😀'.repeat(6000)
-  // UTF-16 长度 12000 > 10000，但码点数 6000 < 10000，服务端可以正常翻译
   assert.ok(emoji.length > LIMITS.maxItemChars)
   assert.ok(countChars(emoji) < LIMITS.maxItemChars)
 
@@ -69,7 +63,6 @@ test('单条自身超限时独占一批，不静默丢弃', () => {
 })
 
 test('单条超 maxItemChars 但未超字符总量的项也必须独占（回归：拖累整批 413）', () => {
-  // 20000 字：> maxItemChars(10000) 但 < maxBatchTotalChars(50000)
   const texts = ['a'.repeat(20_000), ...Array.from({ length: 5 }, () => 'hi')]
   const ranges = planBatchRanges(texts, LIMITS)
 
@@ -100,9 +93,6 @@ test('区间连续且完整覆盖，不丢项不重复', () => {
 test('边界：空输入、单项、恰好等于上限', () => {
   assert.deepEqual(planBatchRanges([], LIMITS), [])
   assert.deepEqual(planBatchRanges(['x'], LIMITS), [[0, 1]])
-  // 恰好等于字符上限时不分批。
-  // 字符总量上限 50000 必须拆成多项才能兼顾单条上限 10000：
-  // 5 × 10000 —— 每项都不超 maxItemChars，总量恰好等于 maxBatchTotalChars。
   const exact = Array.from({ length: 5 }, () => 'a'.repeat(LIMITS.maxItemChars))
   assert.deepEqual(planBatchRanges(exact, LIMITS), [[0, 5]])
 })
@@ -120,7 +110,6 @@ test('上限为 0 或负数时退化为每项一批，不产出空区间', () =>
 })
 
 test('分流视口批次：首屏优先置顶，离屏保序延后，总集合不漏不重', () => {
-  // 模拟待翻译节点项
   const items = [
     { id: '1', inViewport: false, text: 'header offscreen' },
     { id: '2', inViewport: true, text: 'hero title' },

@@ -11,12 +11,6 @@ type UpdateState =
   | { kind: 'installing' }
   | { kind: 'error'; message: string }
 
-/**
- * 设置中心的软件更新区块。
- *
- * 更新地址与签名公钥固定在 `tauri.conf.json`，这里只负责“检查 / 安装”两个意图，
- * 不直接调用插件 IPC，保持与其余后端能力一致的强类型命令入口。
- */
 export function UpdateSection({ locale }: { locale: Locale }) {
   const t = getTranslation(locale).settings
   const [state, setState] = useState<UpdateState>({ kind: 'idle' })
@@ -38,7 +32,7 @@ export function UpdateSection({ locale }: { locale: Locale }) {
   const install = async () => {
     setState({ kind: 'installing' })
     const res = await commands.installUpdate()
-    // 成功时应用会自行重启，不会走到这里；失败则保留可见的告警。
+    // 安装成功时应用自行重启，不会返回；只有失败才需要渲染告警
     if (res.status === 'error') {
       setState({ kind: 'error', message: res.error })
     }

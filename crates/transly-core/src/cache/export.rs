@@ -1,11 +1,6 @@
-//! 翻译历史流式导出（CSV / JSON）与时间戳格式化。
-//!
-//! 拆出独立文件只为控制 `cache` 模块体积，逻辑仍属于 `TranslationCache`。
-
 use super::*;
 
 impl TranslationCache {
-    /// 流式导出翻译历史到任意 Write 流中（支持 csv 与 json），避免大记录集一次性内存加载
     pub fn export_history_to_writer<W: std::io::Write>(
         &self,
         writer: &mut W,
@@ -15,12 +10,7 @@ impl TranslationCache {
         let is_csv = format.eq_ignore_ascii_case("csv");
         let kw = keyword.map(|s| s.trim()).filter(|s| !s.is_empty());
 
-        // 导出全程独占一个**独立**只读连接，绝不占用共享 reader。
-        //
-        // 共享 `reader` 是全应用唯一的读连接互斥锁：缓存查询、划词查词、插件整页
-        // 批量查询都走它。导出 10 万条会持续数秒并夹杂磁盘 I/O，若占用共享锁，
-        // 期间上述链路全部排队阻塞（表现为界面与插件翻译假死）。
-        // WAL 模式下独立只读连接与主读写连接互不干扰，因此这里单独开一个。
+        // WAL 模式下单独开只读连接，避免长导出占用共享 reader 互斥锁
         let dedicated = match &self.backend {
             CacheBackend::File { path, .. } => {
                 let conn = Connection::open_with_flags(
@@ -28,9 +18,7 @@ impl TranslationCache {
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
                         | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
-                // 必须与主连接一致地设置 busy_timeout：默认 0ms 会让只读连接在
-                // 写事务/WAL checkpoint 的竞争瞬间直接抛 `database is locked`，
-                // 导致导出中途失败。query_only 则是只读连接的纵深防御。
+                // SQLite 只读连接默认 busy_timeout 为 0ms，遇写事务/WAL checkpoint 会直接报 database is locked
                 conn.execute_batch(
                     r#"
                     PRAGMA busy_timeout = 5000;
@@ -172,11 +160,7 @@ pub(super) fn format_timestamp_iso(ts: i64) -> String {
     let z = days + 719468;
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097;
     let doe = (z - era * 146097) as u32;
-    // Howard Hinnant 民用历法算法（days-from-civil 的逆运算）。
-    // 三个修正除数分别对应「4 年一闰」「100 年不闰」「400 年再闰」，
-    // 必须是 1460 / 36524 / 146096，写成近似的 1024 / 1461 / 142401 会让 `yoe` 偏大 1，
-    // 进而在 `doy = doe - (365*yoe + yoe/4 - yoe/100)` 触发下溢：
-    // debug 构建 panic，release 构建产出 `1970-28071671-3435973839` 这类畸形时间戳。
+    // Howard Hinnant civil-from-days 算法
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);

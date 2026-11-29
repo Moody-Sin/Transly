@@ -1,14 +1,5 @@
-//! 平台代理探测与解析模块
-//!
-//! 支持四种代理模式：
-//! 1. `auto` (默认自动): 优先检测环境变量代理，若无则自动读取系统代理（Windows 注册表等），否则直连；
-//! 2. `system` (系统代理): 强制读取操作系统代理配置（Windows 注册表 Internet Settings 等）；
-//! 3. `manual` (手动配置): 使用用户指定的自定义代理地址（如 `http://127.0.0.1:7890`）；
-//! 4. `none` (不使用代理): 强制直连，明确忽略环境变量与系统代理。
-
 use transly_core::{normalize_proxy_url, ProxyConfig, ProxyMode};
 
-/// 检查环境变量代理
 pub fn detect_env_proxy() -> Option<String> {
     for key in [
         "ALL_PROXY",
@@ -30,32 +21,26 @@ pub fn detect_env_proxy() -> Option<String> {
     None
 }
 
-/// 解析 Windows 注册表中的 ProxyServer 字符串
 pub fn parse_windows_proxy_server(server_str: &str) -> Option<String> {
     let s = server_str.trim();
     if s.is_empty() {
         return None;
     }
 
-    // Windows ProxyServer 支持两种格式：
-    // 1. 单一地址：`127.0.0.1:7890`
-    // 2. 协议分段：`http=127.0.0.1:7890;https=127.0.0.1:7890;ftp=...` 或 `socks=127.0.0.1:1080`
+    // Windows ProxyServer 支持单一地址（127.0.0.1:7890）或协议分段（http=...;https=...;socks=...）。
     if s.contains('=') {
-        // 优先匹配 https 协议分段
         for part in s.split(';') {
             let part = part.trim();
             if let Some(https) = part.strip_prefix("https=") {
                 return normalize_proxy_url(https);
             }
         }
-        // 其次匹配 http 协议分段
         for part in s.split(';') {
             let part = part.trim();
             if let Some(http) = part.strip_prefix("http=") {
                 return normalize_proxy_url(http);
             }
         }
-        // 匹配 socks 协议分段
         for part in s.split(';') {
             let part = part.trim();
             if let Some(socks) = part.strip_prefix("socks=") {
@@ -75,7 +60,6 @@ pub fn parse_windows_proxy_server(server_str: &str) -> Option<String> {
     normalize_proxy_url(s)
 }
 
-/// 探测当前操作系统的系统代理配置
 pub fn detect_system_proxy() -> Option<String> {
     #[cfg(target_os = "windows")]
     {
@@ -102,7 +86,6 @@ fn detect_windows_system_proxy() -> Option<String> {
             return None;
         }
 
-        // 1. 检查 ProxyEnable 是否开启 (必须为 1)
         let mut proxy_enable: u32 = 0;
         let mut enable_type = REG_DWORD;
         let mut enable_size = std::mem::size_of::<u32>() as u32;
@@ -120,7 +103,6 @@ fn detect_windows_system_proxy() -> Option<String> {
             return None;
         }
 
-        // 2. 查询 ProxyServer 字符串字节长度
         let mut server_size: u32 = 0;
         let mut server_type = REG_SZ;
         if RegQueryValueExW(
@@ -138,7 +120,6 @@ fn detect_windows_system_proxy() -> Option<String> {
             return None;
         }
 
-        // 3. 读取 ProxyServer 实际内容
         let u16_len = (server_size as usize / 2) + 1;
         let mut buffer: Vec<u16> = vec![0; u16_len];
         if RegQueryValueExW(
@@ -163,10 +144,6 @@ fn detect_windows_system_proxy() -> Option<String> {
     }
 }
 
-/// 根据用户设置解析出最终实际生效的代理参数: (proxy_url, no_proxy)
-///
-/// - `proxy_url`: 待配置给 HTTP 客户端的完整代理 URL（若有）
-/// - `no_proxy`: 若为 true，代表强制直连（禁用全部代理）
 pub fn resolve_effective_proxy(config: &ProxyConfig) -> (Option<String>, bool) {
     match config.mode {
         ProxyMode::None => (None, true),
@@ -209,7 +186,6 @@ mod tests {
     #[test]
     fn test_parse_windows_proxy_server_protocol_segments() {
         let multi = "ftp=127.0.0.1:21;http=127.0.0.1:8080;https=127.0.0.1:8443";
-        // 优先匹配 https
         assert_eq!(
             parse_windows_proxy_server(multi),
             Some("http://127.0.0.1:8443".to_string())
@@ -264,18 +240,10 @@ mod tests {
         assert_eq!(url_inv, None);
     }
 
-    /// 系统代理探测的**契约测试**（环境无关）。
-    ///
-    /// 回归：该用例曾硬编码 `assert_eq!(sys, Some("http://127.0.0.1:7890"))`，
-    /// 假设当前机器一定开着 127.0.0.1:7890 代理，导致 GitHub Actions
-    /// `windows-latest` runner（无系统代理，返回 None）直接 panic 失败。
-    /// 未开启代理时返回 None 是完全合法的，这里只断言返回值的**形状**。
     #[test]
     fn test_detect_system_proxy_on_current_machine() {
         #[cfg(target_os = "windows")]
         {
-            // 未配置系统代理时返回 None 是合法结果（CI runner 即如此），
-            // 故只在 Some 分支断言返回值的形状。
             if let Some(url) = detect_windows_system_proxy() {
                 assert!(!url.is_empty(), "探测到的代理地址不得为空字符串");
                 assert!(

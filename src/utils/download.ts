@@ -1,9 +1,7 @@
 /**
- * 触发浏览器下载。
- *
- * 两个必须遵守的约束（Chromium / WebView2 实测）：
- * 1. `<a>` 必须先入 DOM，脱离文档树的点击不会触发导航下载；
- * 2. `revokeObjectURL` 必须让出一帧 —— 同步 revoke 会连带取消刚触发的下载。
+ * Chromium / WebView2 约束：
+ * 1. `<a>` 必须先挂载到 DOM，脱离文档树的点击不会触发导航下载；
+ * 2. `revokeObjectURL` 必须让出一帧，同步释放会取消刚触发的下载。
  */
 export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob)

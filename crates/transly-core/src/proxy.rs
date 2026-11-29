@@ -1,17 +1,12 @@
 use serde::{Deserialize, Serialize};
 
-/// 代理模式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
-    /// 默认自动：优先读取环境代理，若无则嗅探系统代理，否则直连
     #[default]
     Auto,
-    /// 系统代理：强制使用操作系统系统代理配置（若无则直连）
     System,
-    /// 手动配置：使用指定的代理地址
     Manual,
-    /// 不使用代理：强制直连，忽略环境与系统代理
     None,
 }
 
@@ -35,7 +30,6 @@ impl ProxyMode {
     }
 }
 
-/// 代理配置
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, specta::Type)]
 pub struct ProxyConfig {
     pub mode: ProxyMode,
@@ -43,10 +37,6 @@ pub struct ProxyConfig {
     pub url: Option<String>,
 }
 
-/// 规整化代理地址
-///
-/// 若用户未显式书写协议前缀（如输入 `127.0.0.1:7890`），自动补全为 `http://127.0.0.1:7890`。
-/// 过滤空白字符；若输入纯空则返回 `None`。
 pub fn normalize_proxy_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -65,9 +55,6 @@ pub fn normalize_proxy_url(raw: &str) -> Option<String> {
     }
 }
 
-/// 脱敏代理 URL 中的 userinfo，避免代理账号密码进入日志。
-///
-/// 仅替换 `@` 之前的 userinfo 为固定掩码，其余部分原样保留。
 pub fn redact_proxy_url(raw: &str) -> String {
     let Some((scheme, rest)) = raw.split_once("://") else {
         return raw.to_string();

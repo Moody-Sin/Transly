@@ -13,16 +13,12 @@ test('normalizeLoopbackServerUrl: 允许合法回环地址', () => {
 })
 
 test('normalizeLoopbackServerUrl: 拦截非回环与恶意地址', () => {
-  // 局域网地址
   assert.equal(normalizeLoopbackServerUrl('http://192.168.1.100:39281'), null)
-  // 伪装域名与外网域名
   assert.equal(normalizeLoopbackServerUrl('http://127.0.0.1.evil.com:39281'), null)
   assert.equal(normalizeLoopbackServerUrl('http://localhost.evil.com'), null)
   assert.equal(normalizeLoopbackServerUrl('http://evil.com'), null)
-  // 非 http 协议
   assert.equal(normalizeLoopbackServerUrl('https://127.0.0.1:39281'), null)
   assert.equal(normalizeLoopbackServerUrl('javascript:alert(1)'), null)
-  // 空值或非字符串
   assert.equal(normalizeLoopbackServerUrl(''), null)
   assert.equal(normalizeLoopbackServerUrl('   '), null)
   assert.equal(normalizeLoopbackServerUrl(null), null)

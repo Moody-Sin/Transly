@@ -19,7 +19,6 @@ test('parseThemePreference: 合法值原样通过，非法值回退默认', () =
   for (const value of THEME_VALUES) {
     assert.equal(parseThemePreference(value), value)
   }
-  // 曾经被 localStorage 写坏的值：非空串、大小写漂移、JSON 串、null/undefined
   assert.equal(parseThemePreference('sepia'), DEFAULT_THEME)
   assert.equal(parseThemePreference('Dark'), DEFAULT_THEME)
   assert.equal(parseThemePreference('"dark"'), DEFAULT_THEME)

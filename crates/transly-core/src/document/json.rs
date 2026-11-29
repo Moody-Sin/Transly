@@ -1,17 +1,10 @@
-//! JSON 本地化语言包与字典解析与重构
-//!
-//! 递归提取 JSON 对象与数组中的叶子字符串值进行翻译，
-//! 严格保护所有 Key 键名、数值、布尔值及嵌套层级结构 100% 不变。
-
 use super::ParsedDocument;
 use serde_json::Value;
 
-/// 依据 RFC 6901 对 JSON Pointer 片段进行转义
 fn escape_pointer_segment(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }
 
-/// 解析 JSON 本地化文件，提取待翻译的叶子字符串值并返回重构闭包。
 pub fn parse_json(content: &str) -> ParsedDocument {
     if content.trim().is_empty() {
         return (Vec::new(), Box::new(|_| String::new()));
@@ -20,7 +13,6 @@ pub fn parse_json(content: &str) -> ParsedDocument {
     let parsed: Value = match serde_json::from_str(content) {
         Ok(v) => v,
         Err(_) => {
-            // 非法 JSON 降级回退为纯文本解析
             return super::txt::parse_txt(content);
         }
     };

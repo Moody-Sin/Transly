@@ -1,8 +1,3 @@
-//! Transly 本地集成测试专用真实 Rust HTTP 服务入口。
-//!
-//! 启动完全真实的 Axum 路由（含真实 Host 守卫、真实 Bearer Token 鉴权、真实 CORS 预检与切批校验），
-//! 底层注入零网络、零凭据依赖的 Stub 引擎，专供全链路跨进程真实端到端测试（Browser Extension E2E）使用。
-
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use transly_core::{Glossary, TranslationCache};

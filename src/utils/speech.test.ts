@@ -34,7 +34,6 @@ test('speech utils: mock 环境下回调与生命周期正常流转', () => {
   let ended = false
   let spokenUtterance: { onstart?: () => void; onend?: () => void; lang?: string } | null = null
 
-  // 模拟全局 window 与 speechSynthesis
   const originalWindow = (globalThis as unknown as { window: unknown }).window
   const mockSynthesis = {
     speaking: true,

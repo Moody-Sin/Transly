@@ -9,13 +9,7 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ')
 
-/**
- * 模态浮层的最小无障碍契约：
- * 打开时聚焦容器、Tab / Shift+Tab 焦点循环、Escape 关闭、关闭后焦点归位到触发元素。
- *
- * 监听挂在 document 的**冒泡**阶段：快捷键录制控件在 window 捕获阶段
- * `stopPropagation`，因此录制中的按键不会再冒泡到这里被误当成「关闭模态」。
- */
+// 在冒泡阶段监听，使捕获阶段已 stopPropagation 的按键不会触发关闭
 export function useDialogFocus(
   isOpen: boolean,
   onClose: () => void,

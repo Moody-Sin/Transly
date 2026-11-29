@@ -1,17 +1,7 @@
-//! Windows OCR：系统原生 `Windows.Media.Ocr`（WinRT），支持中日韩。
+//! Windows OCR：使用 WinRT `Windows.Media.Ocr`。
 //!
-//! # 坐标空间
-//!
-//! `OcrWord::BoundingRect()` 的单位是**喂给 `RecognizeAsync` 那张
-//! `SoftwareBitmap` 的像素**。本模块在大图时先 `clamp_dimensions` 下采样，
-//! 识别完成后按比例缩放回原始输入图的 `(width, height)` 像素尺寸，
-//! 保证 `recognize_words` 对外契约始终与入参 `image` 的像素空间对齐。
-//!
-//! # 置信度
-//!
-//! WinRT 的 `OcrWord` **不提供置信度**，故 `PixelBox::confidence` 恒为 `None`。
-//! `filter_blocks` 对 `None` 放行（不做置信度过滤），这是刻意的：宁可多送一个块，
-//! 也不要因缺元数据把有效文本丢掉。
+//! - `OcrWord::BoundingRect` 基于缩放后 `SoftwareBitmap` 像素，返回前需按比例还原到原图尺寸。
+//! - WinRT 不提供词级置信度，`PixelBox::confidence` 恒为 `None`。
 
 use transly_core::{
     build_candidate_languages, clamp_dimensions, rgba_to_bgra_in_place, OcrErrorDto, PixelBox,
@@ -64,12 +54,12 @@ pub fn recognize_words(
         return Err(OcrErrorDto::no_image());
     }
 
-    // 像素预算校验必须在任何全量拷贝**之前**（与剪贴板路径同理）。
+    // 须在拷贝/缩放像素前校验尺寸上限
     if !transly_core::is_within_ocr_pixel_budget(width, height) {
         return Err(OcrErrorDto::too_large());
     }
 
-    // 尺寸安全下采样（规避 Windows OCR 的 MaxImageDimension 上限抛错）。
+    // 规避 Windows OCR MaxImageDimension 尺寸上限
     let max_dim = windows::Media::Ocr::OcrEngine::MaxImageDimension().unwrap_or(2600);
     let (nw, nh) = clamp_dimensions(width, height, max_dim);
 
@@ -150,7 +140,7 @@ pub fn recognize_words(
                 if text.trim().is_empty() {
                     continue;
                 }
-                // WinRT 的 Rect 用 f32；负值理论上不出现，但取整前先夹到 0 避免 `as` 环绕。
+                // 取整前夹到 >= 0，避免 f32 负值强转 u32 产生异常值
                 words.push(PixelBox::new(
                     rect.X.max(0.0) as u32,
                     rect.Y.max(0.0) as u32,
@@ -161,15 +151,10 @@ pub fn recognize_words(
             }
         }
 
-        // 若当前候选引擎未识别出任何有效文字（例如英文引擎扫描纯中文画面），
-        // 绝不可直接 return 空结果，必须继续尝试后续候选语言包（如 system / zh-Hans-CN）
         if words.is_empty() {
             continue;
         }
 
-        // 若进行了尺寸下采样（规避 Windows OCR 的 MaxImageDimension 上限），
-        // 词框像素坐标必须按比例还原回原始输入图的 (width, height) 像素空间，
-        // 保证上层以原始图尺寸归一化时坐标不偏移、不变小。
         if nw != width || nh != height {
             let scale_x = width as f64 / nw as f64;
             let scale_y = height as f64 / nh as f64;

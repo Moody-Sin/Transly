@@ -8,8 +8,6 @@ export type I18nSchema = typeof zhCN & {
   ocrError: Record<OcrErrorKind, string>
 }
 
-// 显式标注 en 为 I18nSchema：en.json 缺键时编译期报错，
-// 而不是被 `as` 断言静默掩盖（中英文案漂移是回归高发区）。
 const enSchema: I18nSchema = en
 
 const translations: Record<Locale, I18nSchema> = {

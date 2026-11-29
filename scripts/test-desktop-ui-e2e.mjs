@@ -1067,14 +1067,14 @@ async function runDesktopUiE2E() {
     fs.writeFileSync(testFilePath, '# Title\\n\\nThis is a test paragraph.', 'utf-8')
 
     try {
+      // 只触发一次文件选择：首次 setFiles 后 React 即重渲染并移除 dropzone，
+      // 焦点随之回落到 BODY，第二次按键不再打开文件选择器（表现为 filechooser 等待超时）。
       const dropzone = docPage.getByTestId('document-dropzone')
       await dropzone.focus()
-      for (const key of ['Space', 'Enter']) {
-        const chooserEvent = docPage.waitForEvent('filechooser')
-        await docPage.keyboard.press(key)
-        const chooser = await chooserEvent
-        await chooser.setFiles(testFilePath)
-      }
+      const chooserEvent = docPage.waitForEvent('filechooser')
+      await docPage.keyboard.press('Space')
+      const chooser = await chooserEvent
+      await chooser.setFiles(testFilePath)
       await docPage.waitForSelector('[data-testid="start-document-translate"]')
 
       const filenameText = await docPage.textContent('h4')

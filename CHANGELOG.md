@@ -9,7 +9,7 @@
 
 ### 修复
 
-- **稳定桌面 UI E2E 文件选择器流程 (`scripts/test-desktop-ui-e2e.mjs`)**：连续键盘触发文件选择器时立即为每个 chooser 注入测试文件，避免未关闭的原生文件对话框吞掉后续按键导致用例 11 间歇性超时。
+- **稳定桌面 UI E2E 文件选择器流程 (`scripts/test-desktop-ui-e2e.mjs`)**：用例 11 连续按 `Space` 与 `Enter` 触发两次文件选择器，但首次选中文件后 React 即重渲染并移除 dropzone，焦点随之回落到 `BODY`，第二次按键不再打开文件选择器，表现为 `filechooser` 等待 30 秒超时（CI 上必现，本机因渲染时序较快而偶现）。改为只触发一次文件选择器，消除该竞态。
 - **文档翻译完成度分母口径修正 (`crates/transly-core/src/document/mod.rs`)**：`total_chunks` 此前取全部解析块数（含 Markdown 独立代码块/公式占位块、JSON 空字符串叶子等**不送翻译**的块），而 `translated_chunks` 只统计真正送翻成功的块，导致含代码块的 Markdown 等文档即使全部翻译成功，界面仍显示「已翻译 2 / 3 块」、进度百分比永远到不了 100%。分母统一改为实际送翻译的块数，与进度事件 `document-translate-progress` 口径一致；全文无可翻译块时如实报告 `0 / 0`。
 - 统一文档与截图翻译的缓存写入门禁，避免在途任务恢复已清空的历史。
 - 阻止旧配置创建的引擎在配置失效后重新入池，并按端点隔离 LLM 翻译缓存。

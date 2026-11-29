@@ -124,11 +124,13 @@ pub async fn translate_document_content_with_progress<'a>(
         }
     }
 
-    let total_chunks = chunks.len() as u32;
+    // 分母口径为「实际送翻译的块数」：独立代码块/公式占位块、空字符串叶子等不送翻译的块不计入，
+    // 否则完成度百分比与「已翻译 N / M 块」在全部成功时仍达不到 100%。
+    let total_chunks = reqs.len() as u32;
     if reqs.is_empty() {
         return Ok(DocumentTranslateOutcome {
             translated_content: reconstructor(chunks),
-            total_chunks,
+            total_chunks: 0,
             translated_chunks: 0,
             cache_hits: 0,
             engine: deps.engine.id().to_string(),
@@ -140,7 +142,6 @@ pub async fn translate_document_content_with_progress<'a>(
     let mut total_cache_hits = 0u32;
     let mut successful_chunks = 0u32;
     let mut first_error = None;
-    let total_translatable = reqs.len() as u32;
 
     for (start, end) in ranges {
         if let Some(ref mut rx) = cancel_rx {
@@ -181,7 +182,7 @@ pub async fn translate_document_content_with_progress<'a>(
         }
 
         if let Some(ref mut cb) = on_progress {
-            cb(successful_chunks, total_translatable, total_cache_hits);
+            cb(successful_chunks, total_chunks, total_cache_hits);
         }
     }
 
@@ -360,6 +361,94 @@ Second subtitle line.
         let (last_done, last_total, _) = *progress_snapshots.last().unwrap();
         assert_eq!(last_done, 2);
         assert_eq!(last_total, 2);
+    }
+
+    #[tokio::test]
+    async fn test_markdown_code_fence_not_counted_in_total_chunks() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let engine = MockEchoEngine;
+
+        let deps = BatchPipelineDeps {
+            engine: &engine,
+            cache: &cache,
+            glossary: &glossary,
+            cache_enabled: true,
+            cache_writer: None,
+        };
+
+        let content = "Paragraph one.\n\n```rust\nfn main() {}\n```\n\nParagraph two.";
+        let outcome = translate_document_content(deps, content, DocumentFormat::Md, "en", "zh-CN")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.total_chunks, 2,
+            "独立代码块不送翻译，不得计入完成度分母"
+        );
+        assert_eq!(outcome.translated_chunks, 2);
+        assert_eq!(
+            outcome.translated_chunks, outcome.total_chunks,
+            "全部可翻译块成功后完成度必须是 100%"
+        );
+        assert!(
+            outcome
+                .translated_content
+                .contains("```rust\nfn main() {}\n```"),
+            "代码块必须原样保留，实际: {}",
+            outcome.translated_content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_empty_string_not_counted_in_total_chunks() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let engine = MockEchoEngine;
+
+        let deps = BatchPipelineDeps {
+            engine: &engine,
+            cache: &cache,
+            glossary: &glossary,
+            cache_enabled: true,
+            cache_writer: None,
+        };
+
+        let content = r#"{"title":"Welcome","subtitle":"","note":"Second"}"#;
+        let outcome =
+            translate_document_content(deps, content, DocumentFormat::Json, "en", "zh-CN")
+                .await
+                .unwrap();
+
+        assert_eq!(
+            outcome.total_chunks, 2,
+            "空字符串叶子不送翻译，不得计入完成度分母"
+        );
+        assert_eq!(outcome.translated_chunks, 2);
+        assert_eq!(outcome.translated_chunks, outcome.total_chunks);
+    }
+
+    #[tokio::test]
+    async fn test_document_without_translatable_chunks_reports_zero() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let engine = MockEchoEngine;
+
+        let deps = BatchPipelineDeps {
+            engine: &engine,
+            cache: &cache,
+            glossary: &glossary,
+            cache_enabled: true,
+            cache_writer: None,
+        };
+
+        let content = "```rust\nfn main() {}\n```";
+        let outcome = translate_document_content(deps, content, DocumentFormat::Md, "en", "zh-CN")
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.total_chunks, 0);
+        assert_eq!(outcome.translated_chunks, 0);
     }
 
     #[tokio::test]

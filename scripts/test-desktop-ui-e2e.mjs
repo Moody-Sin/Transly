@@ -1073,7 +1073,7 @@ async function runDesktopUiE2E() {
         const chooserEvent = docPage.waitForEvent('filechooser')
         await docPage.keyboard.press(key)
         const chooser = await chooserEvent
-        if (key === 'Enter') await chooser.setFiles(testFilePath)
+        await chooser.setFiles(testFilePath)
       }
       await docPage.waitForSelector('[data-testid="start-document-translate"]')
 

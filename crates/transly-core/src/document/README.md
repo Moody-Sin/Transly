@@ -32,7 +32,8 @@
 
 1. **解析提取 (`parse_*`)**：将文档切分为待翻译正文块（`Vec<String>`）和一个拥有所有权、完全包含还原所需信息的重构闭包（`DocumentReconstructor`）。
 2. **切批调度 (`translate_document_content`)**：
-   - 过滤纯空白块（空白块直接透传，规避引擎空输入错误）；
+   - 过滤纯空白块与免翻占位块（Markdown 独立代码块/公式块），这些块直接透传，规避引擎空输入错误；
+   - 完成度分母 `total_chunks` 为**实际送翻译的块数**，与进度事件一致；不送翻译的块不计入，否则全量成功的文档仍达不到 100%；
    - 借助 `plan_batch_ranges` 将非空块严格切分为符合 `MAX_BATCH_ITEMS`（30）与 `MAX_BATCH_TOTAL_CHARS`（50,000）的批次；
    - 调用 `translate_batch_with_cache` 享受本地 SQLite/L1 缓存与原子事务写入；
    - 逐项容错隔离：单个块失败时安全回退至该块原文，绝不抛出整篇文档失败。

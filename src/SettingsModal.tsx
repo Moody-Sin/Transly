@@ -28,7 +28,6 @@ interface SettingsModalProps {
   t: I18nSchema
   theme: ThemePreference
   setTheme: (mode: ThemePreference) => void
-  // 凭据与模型配置
   deeplKey: string
   setDeeplKey: (v: string) => void
   deeplConfigured: boolean
@@ -56,7 +55,6 @@ interface SettingsModalProps {
   handleTestEngine: (engineId: string) => void
   handleDeleteKey: (engineId: string) => void
   handleSaveKeys: () => void
-  // 快捷键
   customShortcut: string
   setCustomShortcut: (v: string) => void
   handleSaveShortcut: () => Promise<void>
@@ -69,12 +67,10 @@ interface SettingsModalProps {
   setCustomScreenshotShortcut: (v: string) => void
   handleSaveScreenshotShortcut: () => Promise<void>
   screenshotShortcutConflict: string
-  // 划词替换与风格
   preferredReplaceEngine: string
   handleSavePreferredReplaceEngine: (v: string) => void
   llmStyle: LlmStylePreference
   setLlmStyle: (v: LlmStylePreference) => void
-  // 网络代理
   proxyMode: ProxyMode
   setProxyMode: (v: ProxyMode) => void
   proxyUrl: string
@@ -83,17 +79,14 @@ interface SettingsModalProps {
   handleSaveProxyConfig: (mode: ProxyMode, url: string) => void
   handleTestProxy: () => void
   proxyTestStatus: EngineTestResult | null
-  // 剪贴板与服务状态
   clipboardMonitor: boolean
   handleToggleClipboardMonitor: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>
   handleRotateToken: () => void
   rotatingToken: boolean
   serverStatus: ServerStatus | null
   offlineStatus: OfflineEngineStatusDto | null
-  // 缓存
   cacheEnabled: boolean
   handleToggleCacheEnabled: (e: React.ChangeEvent<HTMLInputElement>) => Promise<void>
-  // 术语库
   glossaryList: GlossaryTermDto[]
   glossarySearch: string
   glossarySource: string
@@ -106,7 +99,6 @@ interface SettingsModalProps {
   handleAddGlossary: () => void
   handleDeleteGlossary: (source: string) => void
   loadGlossaryList: () => void
-  // 状态提示
   saveStatus: string | null
   saveStatusIsError: boolean
   setSaveStatus: (msg: string | null, isError?: boolean, ttlMs?: number) => void
@@ -228,7 +220,6 @@ export function SettingsModal({
         </div>
 
         <div className="mt-4 flex flex-1 flex-col gap-4 overflow-y-auto pr-1 text-xs">
-          {/* 外观主题设置 */}
           <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-100 dark:border-slate-800">
             <span className="font-medium text-slate-700 dark:text-slate-200">
               {t.settings.themeTitle}
@@ -254,7 +245,6 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* API 密钥管理 */}
           <CredentialsSection
             t={t}
             deeplKey={deeplKey}
@@ -286,7 +276,6 @@ export function SettingsModal({
             handleSaveKeys={handleSaveKeys}
           />
 
-          {/* 全局划词快捷键设置 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-medium text-slate-700 dark:text-slate-200">
@@ -307,7 +296,6 @@ export function SettingsModal({
             )}
           </div>
 
-          {/* 划词原地替换快捷键设置 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-medium text-slate-700 dark:text-slate-200">
@@ -328,7 +316,6 @@ export function SettingsModal({
             )}
           </div>
 
-          {/* 截图翻译快捷键设置 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-medium text-slate-700 dark:text-slate-200">
@@ -351,7 +338,6 @@ export function SettingsModal({
             )}
           </div>
 
-          {/* 划词原地替换首选引擎设置 */}
           <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-medium text-slate-700 dark:text-slate-200">
@@ -374,7 +360,6 @@ export function SettingsModal({
             </select>
           </div>
 
-          {/* LLM 风格偏好设置 */}
           <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-medium text-slate-700 dark:text-slate-200">
@@ -406,7 +391,6 @@ export function SettingsModal({
             </select>
           </div>
 
-          {/* 网络代理设置 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div className="flex items-center justify-between">
               <div>
@@ -476,7 +460,6 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* 剪贴板监听开关 */}
           <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div>
               <div className="font-medium text-slate-700 dark:text-slate-200">
@@ -492,7 +475,6 @@ export function SettingsModal({
             />
           </div>
 
-          {/* 插件通信 Token 轮换管理 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div className="flex items-center justify-between">
               <div>
@@ -536,7 +518,6 @@ export function SettingsModal({
             )}
           </div>
 
-          {/* 纯本地离线引擎与模型 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div className="flex items-center justify-between">
               <div>
@@ -595,10 +576,8 @@ export function SettingsModal({
             </div>
           </div>
 
-          {/* 软件更新 */}
           <UpdateSection locale={locale} />
 
-          {/* 缓存数据管理 */}
           <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
             <div className="flex items-center justify-between">
               <div>
@@ -665,10 +644,7 @@ export function SettingsModal({
             handleAddGlossary={handleAddGlossary}
             handleDeleteGlossary={handleDeleteGlossary}
             loadGlossaryList={loadGlossaryList}
-            onMessage={(message, isError) => {
-              setSaveStatus(message, isError)
-              setTimeout(() => setSaveStatus(null), 3000)
-            }}
+            onMessage={(message, isError) => setSaveStatus(message, isError, 3000)}
           />
 
           {saveStatus && (

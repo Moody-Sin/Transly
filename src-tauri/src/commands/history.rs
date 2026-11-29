@@ -1,5 +1,3 @@
-//! 术语库、翻译历史、缓存开关、剪贴板识别与离线引擎状态命令。
-
 use super::*;
 
 pub const MAX_GLOSSARY_TERM_CHARS: usize = 4_096;
@@ -35,7 +33,6 @@ pub async fn add_glossary_term(
     glossary: tauri::State<'_, Arc<RwLock<Glossary>>>,
 ) -> Result<(), String> {
     validate_glossary_input(&source, &target)?;
-    // SQLite 写入为同步阻塞 I/O，禁止占用 async 运行时工作线程
     let is_match_case = match_case.unwrap_or(true);
     let cache_ref = cache.inner().clone();
     let (write_source, write_target) = (source.clone(), target.clone());
@@ -50,7 +47,6 @@ pub async fn add_glossary_term(
     Ok(())
 }
 
-/// 在单个 SQLite 事务与单次内存写锁内批量导入术语库词条，避免 CSV 批量导入逐条 IPC 与 fsync。
 #[tauri::command]
 #[specta::specta]
 pub async fn import_glossary_terms(
@@ -111,7 +107,6 @@ pub async fn import_glossary_terms(
 pub async fn get_glossary_terms(
     cache: tauri::State<'_, Arc<TranslationCache>>,
 ) -> Result<Vec<GlossaryTermDto>, String> {
-    // SQLite 同步 I/O 必须移出主线程：全表查询在缓存膨胀时可达数十毫秒
     let cache_ref = cache.inner().clone();
     tokio::task::spawn_blocking(move || {
         cache_ref
@@ -150,7 +145,6 @@ pub async fn delete_glossary_term(
     .map_err(|e| format!("术语删除任务调度异常: {e}"))?
     .map_err(|e| e.to_string())?;
 
-    // 增量从内存术语库中移除该词条（自动标记 dirty 并使已编译缓存失效，杜绝全量查库与全量重建）
     let mut g = glossary.write().await;
     g.remove(&source);
     Ok(())
@@ -162,8 +156,6 @@ pub async fn clear_cache(
     cache: tauri::State<'_, Arc<TranslationCache>>,
     cache_controller: tauri::State<'_, Arc<crate::cache_controller::CacheController>>,
 ) -> Result<u32, String> {
-    // 必须走 CacheController 以递增 generation：否则在途请求会把刚清掉的记录写回。
-    // DELETE 全表在 10 万条缓存下是长事务，必须移出主线程避免 UI 硬卡
     let cache_ref = cache.inner().clone();
     let controller = cache_controller.inner().clone();
     tokio::task::spawn_blocking(move || {
@@ -176,7 +168,6 @@ pub async fn clear_cache(
     .unwrap_or_else(|e| Err(format!("缓存清理任务调度异常: {e}")))
 }
 
-/// 分页读取翻译历史（最近优先）。`limit` / `offset` 由前端控制。
 #[tauri::command]
 #[specta::specta]
 pub async fn get_translation_history(
@@ -187,7 +178,6 @@ pub async fn get_translation_history(
     if limit > 1_000_000 {
         return Err("历史读取数量超过上限".to_string());
     }
-    // SQLite 同步 I/O 禁止占用 async 工作线程
     let cache_ref = cache.inner().clone();
     tokio::task::spawn_blocking(move || {
         cache_ref
@@ -198,7 +188,6 @@ pub async fn get_translation_history(
     .unwrap_or_else(|e| Err(format!("翻译历史读取任务调度异常: {e}")))
 }
 
-/// 根据关键词检索翻译历史（支持模糊匹配原文与译文）
 #[tauri::command]
 #[specta::specta]
 pub async fn search_translation_history(
@@ -207,6 +196,9 @@ pub async fn search_translation_history(
     offset: u32,
     cache: tauri::State<'_, Arc<TranslationCache>>,
 ) -> Result<Vec<CacheEntry>, String> {
+    if limit > 1_000_000 {
+        return Err("历史读取数量超过上限".to_string());
+    }
     if keyword.chars().count() > MAX_HISTORY_KEYWORD_CHARS {
         return Err("历史搜索关键词超过长度上限".to_string());
     }
@@ -220,14 +212,12 @@ pub async fn search_translation_history(
     .unwrap_or_else(|e| Err(format!("翻译历史搜索任务调度异常: {e}")))
 }
 
-/// 按 `cache_key` 删除单条翻译历史。
 #[tauri::command]
 #[specta::specta]
 pub async fn delete_history_entry(
     cache_key: String,
     cache: tauri::State<'_, Arc<TranslationCache>>,
 ) -> Result<bool, String> {
-    // SQLite 同步 I/O 禁止占用 async 工作线程
     let cache_ref = cache.inner().clone();
     tokio::task::spawn_blocking(move || {
         cache_ref
@@ -280,7 +270,6 @@ pub(crate) fn next_export_path(dir: &std::path::Path, stamp: u64, ext: &str) -> 
     dir.join(format!("transly-history-{stamp}-overflow.{ext}"))
 }
 
-/// 流式将翻译历史记录导出为本地文件（写入用户 Downloads 目录），零大内存 IPC 传输与 UI 阻塞
 #[tauri::command]
 #[specta::specta]
 pub async fn export_translation_history(
@@ -346,8 +335,6 @@ pub async fn set_cache_enabled(
         controller.enable();
         Ok(())
     } else {
-        // 在同一门禁锁内递增 generation 并清空旧磁盘缓存，彻底原子闭环；
-        // 清空为 SQLite 长事务，同样移出主线程
         let controller_ref = controller.inner().clone();
         let cache_ref = cache.inner().clone();
         tokio::task::spawn_blocking(move || controller_ref.disable_and_clear(&cache_ref))

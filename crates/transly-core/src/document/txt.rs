@@ -1,5 +1,3 @@
-//! 纯文本 (.txt) 文档解析与重构
-
 use super::ParsedDocument;
 
 #[derive(Debug, Clone)]
@@ -8,11 +6,6 @@ enum TxtSegment {
     Text(usize),
 }
 
-/// 解析纯文本，提取段落内容并返回重构闭包。
-///
-/// 算法原理：
-/// 寻找连续非空白行作为翻译块（段落），段落之间的换行符与空白作为定界符保留。
-/// 重构时使用相同定界符拼接译文，实现 100% 格式还原（包括 CRLF/LF 与多个连续换行）。
 pub fn parse_txt(content: &str) -> ParsedDocument {
     if content.is_empty() {
         return (Vec::new(), Box::new(|_| String::new()));
@@ -25,7 +18,6 @@ pub fn parse_txt(content: &str) -> ParsedDocument {
     let mut last_idx = 0;
 
     while let Some(&(idx, ch)) = chars.peek() {
-        // 判断是否是换行符定界区
         if ch == '\r' || ch == '\n' {
             let start = idx;
             let mut end = idx;
@@ -37,40 +29,33 @@ pub fn parse_txt(content: &str) -> ParsedDocument {
                     break;
                 }
             }
-            // 只有当定界符内包含至少一个换行符时才视为段落分隔符
             let delim_slice = &content[start..end];
             if delim_slice.contains('\n') || delim_slice.contains('\r') {
                 segments.push(TxtSegment::Delim(delim_slice.to_string()));
                 last_idx = end;
-            } else {
-                // 仅普通行内空格，继续
             }
         } else {
-            // 正文段落：直到遇到连续两个换行符或行首空行
             let start = last_idx;
             let mut end = last_idx;
             while let Some(&(i, c)) = chars.peek() {
                 if c == '\r' || c == '\n' {
-                    // 查看换行之后是否又是换行（即空行分割）
                     let mut lookahead = chars.clone();
-                    lookahead.next(); // 消费当前的 \r 或 \n
+                    lookahead.next();
                     if let Some(&(_, next_c)) = lookahead.peek() {
                         if c == '\r' && next_c == '\n' {
-                            lookahead.next(); // 消费 \n
+                            lookahead.next();
                         }
                     }
-                    // 检查下下个字符是否是换行或空白行
                     let is_paragraph_end = if let Some(&(_, after_eol)) = lookahead.peek() {
                         after_eol == '\r' || after_eol == '\n'
                     } else {
-                        true // 文件末尾
+                        true
                     };
 
                     if is_paragraph_end {
                         end = i;
                         break;
                     } else {
-                        // 仅段内普通单换行，继续作为同段内容
                         chars.next();
                         end = i + c.len_utf8();
                     }

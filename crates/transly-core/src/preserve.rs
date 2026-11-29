@@ -1,45 +1,35 @@
-//! Markdown 与代码块保护模块
-//!
-//! 在翻译前提取多行代码块、行内代码与数学公式，替换为 Unicode 专有括线占位符，
-//! 翻译完成后精确还原，防止翻译引擎将代码和变量名误翻或破坏格式。
-
 pub struct PreservedText {
     pub text: String,
     pub stash: Vec<String>,
 }
 
-/// 占位符前缀。形如 `⟦TRANSLY_CODE_0⟧`，用 Unicode 专有括线避免与普通文本混淆。
 const PLACEHOLDER_PREFIX: &str = "⟦TRANSLY_CODE_";
-/// 转义前缀。见 `restore_code_blocks` 的防自污染说明。
 const LITERAL_PREFIX: &str = "⟦TRANSLY_LITERAL_";
 
-/// 容忍大模型在占位符括线内插入空格的容错正则。
-/// 静态化以避免每次还原都重新解析并编译 DFA（批量翻译下逐项命中）。
 static PLACEHOLDER_REGEX: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
     regex::Regex::new(r"⟦\s*TRANSLY_CODE_(\d+)\s*⟧").expect("占位符容错正则是编译期常量，必须合法")
 });
+
+pub fn is_placeholder_only(text: &str) -> bool {
+    PLACEHOLDER_REGEX.replace_all(text, "").trim().is_empty()
+}
 
 #[inline]
 fn placeholder(idx: usize) -> String {
     format!("{PLACEHOLDER_PREFIX}{idx}⟧")
 }
 
-/// 提取文本中的代码块并用安全占位符替换
 pub fn stash_code_blocks(input: &str) -> PreservedText {
     let mut stash = Vec::new();
     let mut output = String::with_capacity(input.len());
     let mut chars = input.char_indices().peekable();
 
     while let Some((idx, ch)) = chars.next() {
-        // 1. 检查多行代码块: ``` 及更长围栏 (支持 CommonMark 4+ 反引号长围栏)
         if ch == '`' && input[idx..].starts_with("```") {
             let start = idx;
             let fence_len = input[start..].chars().take_while(|&c| c == '`').count();
             let fence_pattern = "`".repeat(fence_len);
 
-            // 用克隆迭代器扫描闭合围栏，绝不消耗主迭代器：
-            // 未闭合时主迭代器必须仍停在围栏之后，后续正文才能继续参与翻译。
-            // 必须跳过起始围栏剩余的反引号（因为主循环在 idx 处只取出了首个反引号）
             let mut scan = chars.clone();
             for _ in 1..fence_len {
                 scan.next();
@@ -49,8 +39,20 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
             for (i, c) in scan {
                 if c == '`' && input[i..].starts_with(&fence_pattern) {
                     let close_len = input[i..].chars().take_while(|&k| k == '`').count();
-                    end = Some(i + close_len);
-                    break;
+                    let line_prefix = input[..i]
+                        .rsplit_once('\n')
+                        .map(|(_, s)| s)
+                        .unwrap_or(&input[..i]);
+                    let line_suffix = input[i + close_len..].split('\n').next().unwrap_or("");
+                    if line_prefix.chars().all(|k| k == ' ' || k == '\t')
+                        && line_suffix
+                            .trim_end_matches('\r')
+                            .chars()
+                            .all(|k| k == ' ' || k == '\t')
+                    {
+                        end = Some(i + close_len);
+                        break;
+                    }
                 }
             }
 
@@ -69,9 +71,6 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
                     output.push_str(&ph);
                 }
                 None => {
-                    // 未闭合的围栏：其后全部内容按原文原样输出（不做任何 stash）。
-                    // 两种错误必须同时避免——把剩余正文当代码会静默丢失翻译，
-                    // 而只输出 "```" 剩下的反引号又会被误判成行内代码。
                     output.push_str(&input[start..]);
                     return PreservedText {
                         text: output,
@@ -82,7 +81,6 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
             continue;
         }
 
-        // 2. 检查行内代码: `
         if ch == '`' {
             let start = idx;
             let mut end = None;
@@ -91,13 +89,11 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
                     end = Some(i + 1);
                     break;
                 } else if c == '\n' {
-                    // 行内代码不跨行
                     break;
                 }
             }
 
             if let Some(e) = end {
-                // 推进主迭代器到 e 对应的字符
                 while let Some(&(i, _)) = chars.peek() {
                     if i < e {
                         chars.next();
@@ -111,19 +107,17 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
                 output.push_str(&ph);
                 continue;
             } else {
-                // 未闭合，作为普通字符
                 output.push('`');
                 continue;
             }
         }
 
-        // 3. 检查块级数学公式: $$...$$
         if ch == '$' && input[idx..].starts_with("$$") {
             let start = idx;
             let is_escaped = start > 0 && input[..start].ends_with('\\');
             if !is_escaped {
                 let mut scan = chars.clone();
-                scan.next(); // 消费开头的第二个 $
+                scan.next();
 
                 let mut end = None;
                 let mut prev_char = '$';
@@ -149,8 +143,6 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
                     output.push_str(&ph);
                     continue;
                 } else {
-                    // 未闭合的块级公式：消费第二个 '$'，按普通字符输出 "$$"，
-                    // 彻底防止下一个循环将第二个 '$' 误判为行内公式起点而贪婪吞噬后续大段正文
                     if let Some(&(_, next_c)) = chars.peek() {
                         if next_c == '$' {
                             chars.next();
@@ -162,7 +154,6 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
             }
         }
 
-        // 4. 检查行内数学公式: $...$
         if ch == '$' && !input[idx..].starts_with("$$") {
             let start = idx;
             let is_escaped = start > 0 && input[..start].ends_with('\\');
@@ -178,7 +169,6 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
                 let mut prev_char = '$';
                 for (i, c) in chars.clone() {
                     if c == '\n' {
-                        // 行内公式不跨行
                         break;
                     }
                     if c == '$' && prev_char != '\\' && !prev_char.is_whitespace() {
@@ -214,17 +204,6 @@ pub fn stash_code_blocks(input: &str) -> PreservedText {
     }
 }
 
-/// 将占位符精确还原为原代码块，包含对大模型偶发空格变形的容错兜底
-///
-/// 防自污染：占位符是纯可预测文本，若原文自身含有 `⟦TRANSLY_CODE_n⟧`
-/// （技术文档讲解本占位符语法、或用户粘贴了含占位符的片段），展开后会被
-/// 后续轮次当成真占位符再次替换，用户原文被静默改写。
-/// 因此先把 stash 内容的占位符形态转义为 `LITERAL_PREFIX`，替换完成后再统一还原。
-/// 该方案与替换顺序无关，可彻底杜绝双向污染。
-///
-/// 漏还原兜底：大模型时常直接吞掉占位符（尤其在长文档里），若只做替换，
-/// 对应的代码块/公式就会被静默丢弃。因此全程记录每个索引是否被成功还原，
-/// 未被还原的按原顺序安全追加回文末。
 pub fn restore_code_blocks(input: &str, stash: &[String]) -> String {
     let safe_stash: Vec<String> = stash
         .iter()
@@ -232,19 +211,8 @@ pub fn restore_code_blocks(input: &str, stash: &[String]) -> String {
         .collect();
 
     let mut result = input.to_string();
-    // 记录每个索引是否已成功还原（精确匹配或正则容错匹配任一命中即算成功）
     let mut restored_flags = vec![false; safe_stash.len()];
 
-    // 1. 优先执行完全精确匹配替换
-    for (idx, original) in safe_stash.iter().enumerate() {
-        let ph = placeholder(idx);
-        if result.contains(&ph) {
-            restored_flags[idx] = true;
-            result = result.replace(&ph, original);
-        }
-    }
-
-    // 2. 二级容错：大模型翻译时偶发在特殊括线内引入空格（如 ⟦ TRANSLY_CODE_0 ⟧）
     if result.contains("⟦") && result.contains("⟧") {
         result = PLACEHOLDER_REGEX
             .replace_all(&result, |caps: &regex::Captures| {
@@ -263,8 +231,6 @@ pub fn restore_code_blocks(input: &str, stash: &[String]) -> String {
             .into_owned();
     }
 
-    // 3. 漏还原兜底：大模型漏掉占位符时，绝不能静默丢弃代码块或公式，
-    //    按索引顺序把未还原内容安全追加回文末，保证信息零丢失。
     for (idx, restored) in restored_flags.iter().enumerate() {
         if *restored {
             continue;
@@ -273,7 +239,6 @@ pub fn restore_code_blocks(input: &str, stash: &[String]) -> String {
             if original.is_empty() {
                 continue;
             }
-            // 与已有译文之间插入必要分隔，避免与末尾单词粘连
             if !result.is_empty() && !result.ends_with(char::is_whitespace) {
                 if original.contains('\n') {
                     result.push('\n');
@@ -285,7 +250,6 @@ pub fn restore_code_blocks(input: &str, stash: &[String]) -> String {
         }
     }
 
-    // 4. 还原被转义的字面量
     result.replace(LITERAL_PREFIX, PLACEHOLDER_PREFIX)
 }
 
@@ -301,7 +265,6 @@ mod tests {
         assert!(preserved.text.contains("⟦TRANSLY_CODE_0⟧"));
         assert!(!preserved.text.contains("println!"));
 
-        // 模拟翻译（占位符保持不变）
         let translated = preserved
             .text
             .replace("请阅读以下代码：", "Please read the code:");
@@ -328,7 +291,6 @@ mod tests {
             "`let x = 1;`".to_string(),
             "```\nprintln!();\n```".to_string(),
         ];
-        // 模拟 LLM 引入空格的译文
         let translated = "Here is ⟦ TRANSLY_CODE_0 ⟧ and block ⟦TRANSLY_CODE_1 ⟧.";
         let restored = restore_code_blocks(translated, &stash);
         assert_eq!(
@@ -345,8 +307,6 @@ mod tests {
         assert_eq!(preserved.text, input);
     }
 
-    /// 回归：未闭合的三反引号围栏不得把其后全部正文当成代码吞掉。
-    /// AI 生成与流式截断的 Markdown 极易产生未闭合围栏。
     #[test]
     fn test_unclosed_code_fence_does_not_swallow_body() {
         let input =
@@ -365,15 +325,12 @@ mod tests {
         assert_eq!(restored, input, "无 stash 时还原必须是恒等变换");
     }
 
-    /// 回归：原文自身含有形似占位符的文本时，还原过程不得把它当成真占位符
-    /// 二次替换，导致用户原文被静默改写。
     #[test]
     fn test_restore_is_not_polluted_by_placeholder_lookalike() {
         let input = "a `⟦TRANSLY_CODE_1⟧` b `keepme`";
         let preserved = stash_code_blocks(input);
         assert_eq!(preserved.stash.len(), 2);
 
-        // 译文原样返回（占位符未被翻译引擎破坏）
         let restored = restore_code_blocks(&preserved.text, &preserved.stash);
         assert_eq!(
             restored, input,
@@ -381,8 +338,6 @@ mod tests {
         );
     }
 
-    /// 更刁钻的情形：stash 内容引用了一个**尚未处理**的索引。
-    /// 仅靠倒序替换无法挡住这种情况，转义方案才能彻底解决。
     #[test]
     fn test_restore_isolates_back_references_across_indices() {
         let preserved = PreservedText {
@@ -453,7 +408,6 @@ mod tests {
         assert!(preserved.text.contains("$100 美元和 $200 美元"));
         assert!(preserved.text.contains("\\$not_math$"));
 
-        // 模拟翻译
         let translated = preserved
             .text
             .replace("考虑欧拉公式", "Consider Euler's formula")
@@ -479,16 +433,12 @@ mod tests {
         assert_eq!(restored, input);
     }
 
-    /// 回归：大模型在长文档中时常直接吞掉占位符。若只做替换，
-    /// 对应的代码块与公式会被静默丢弃——译文看起来「通顺」，用户却永久丢失原文内容。
     #[test]
     fn test_restore_preserves_stash_when_marker_dropped() {
-        // 场景 1：译文完全漏掉代码块占位符
         let input = "请阅读以下代码：\n```rust\nfn main() {}\n```\n这是说明。";
         let preserved = stash_code_blocks(input);
         assert_eq!(preserved.stash.len(), 1);
 
-        // 模拟大模型漏译占位符：只翻译了正文，占位符整个消失
         let translated = "Please read the code:\nThis is the description.";
         let restored = restore_code_blocks(translated, &preserved.stash);
 
@@ -500,13 +450,11 @@ mod tests {
             restored.starts_with("Please read the code:\nThis is the description."),
             "译文正文必须完整保留：{restored}"
         );
-        // 追加位置必须与译文之间保持分隔，不得与末尾单词粘连
         assert!(
             !restored.contains("description.```"),
             "追加内容不得与译文粘连：{restored}"
         );
 
-        // 场景 2：漏掉的是数学公式（行内 + 块级）
         let math_input = "欧拉公式 $e^{i\\pi}+1=0$ 与积分：\n$$\\int_0^1 x dx$$";
         let math_preserved = stash_code_blocks(math_input);
         assert_eq!(math_preserved.stash.len(), 2);
@@ -523,7 +471,6 @@ mod tests {
             "漏掉的块级公式必须被保留：{math_restored}"
         );
 
-        // 场景 3：部分命中、部分漏掉时，只有漏掉的那个被追加，且按索引顺序
         let stash = vec!["`a`".to_string(), "`b`".to_string()];
         let partial = restore_code_blocks(&format!("命中 {} 但漏掉", placeholder(0)), &stash);
         assert!(partial.contains("`a`"), "已命中项必须原位还原：{partial}");
@@ -534,7 +481,6 @@ mod tests {
             "已还原项不得被重复追加：{partial}"
         );
 
-        // 场景 4：无 stash 时必须是恒等变换（不得凭空追加任何内容）
         assert_eq!(restore_code_blocks("plain text", &[]), "plain text");
     }
 }

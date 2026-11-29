@@ -8,7 +8,6 @@ use transly_core::{
 
 pub type SecretGetter = Arc<dyn Fn(&str) -> anyhow::Result<String> + Send + Sync>;
 
-/// 引擎连接池与单例缓存管理器
 #[derive(Clone)]
 pub struct EnginePool {
     default_engine: Arc<std::sync::RwLock<Arc<dyn TranslateEngine>>>,
@@ -54,7 +53,6 @@ impl EnginePool {
         }
     }
 
-    /// 关联本地 SQLite 缓存管理器以优先读取配置，避免阻塞冷启动
     pub fn with_cache(app_cache: Arc<TranslationCache>) -> Self {
         let proxy = Self::resolve_proxy_from_cache(Some(&app_cache));
         let google = Self::create_default_google(&proxy);
@@ -68,7 +66,6 @@ impl EnginePool {
         }
     }
 
-    /// 测试专用：注入模拟凭据读取器，避免触碰开发者与 CI 的真实系统凭据库。
     #[cfg(test)]
     pub fn with_secret_getter(getter: SecretGetter) -> Self {
         let proxy = Self::resolve_proxy_from_cache(None);
@@ -83,7 +80,6 @@ impl EnginePool {
         }
     }
 
-    /// 测试专用：注入零网络、零凭据的默认引擎。
     pub fn with_default_engine(default_engine: Arc<dyn TranslateEngine>) -> Self {
         Self {
             default_engine: Arc::new(std::sync::RwLock::new(default_engine)),
@@ -102,7 +98,6 @@ impl EnginePool {
             .unwrap_or_else(|poisoned| poisoned.into_inner().clone())
     }
 
-    /// 获取或按需复用创建引擎实例（直出原生引擎，不执行自动降级）
     pub async fn get_engine(&self, engine_id: &str) -> Arc<dyn TranslateEngine> {
         let id_clean = engine_id.trim().to_lowercase();
         if id_clean.is_empty() || id_clean == "google" || id_clean == "google_web" {
@@ -210,7 +205,8 @@ impl EnginePool {
                     llm
                 }
                 "offline" => {
-                    let (data_dir, _) = crate::storage::resolve_data_dir("com.moodysin.transly");
+                    let (data_dir, _) =
+                        crate::storage::resolve_data_dir(crate::storage::APP_IDENTIFIER);
                     let models_dir = data_dir.join("models");
                     let _ = std::fs::create_dir_all(&models_dir);
                     Arc::new(transly_core::engine::OfflineEngine::with_models_dir(
@@ -224,7 +220,6 @@ impl EnginePool {
         .unwrap_or_else(|_| self.default_engine())
     }
 
-    /// 代理配置发生变更时，重新加载代理策略并重置全部引擎连接池缓存
     pub async fn reload_proxy(&self) {
         if !self.is_custom_default {
             let app_cache = self.app_cache.clone();
@@ -244,7 +239,6 @@ impl EnginePool {
         map.clear();
     }
 
-    /// 密钥更新或删除时，使对应引擎缓存失效。
     pub async fn invalidate(&self, engine_id: &str) {
         let id = engine_id.trim().to_lowercase();
         let mut map = self.cache.write().await;

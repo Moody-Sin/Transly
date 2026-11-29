@@ -16,14 +16,6 @@ use transly_core::{AppConfig, Glossary, TranslationCache};
 
 use src_tauri::commands::place_float_near_cursor;
 
-/// 解析应用数据目录，并一次性把旧版缓存迁移过来。
-///
-/// 目录用 Tauri 约定 `data_dir/<identifier>`，而非旧版手拼的 `%APPDATA%\Transly`：
-/// 后者与沙箱、清理、多用户策略都对不上，macOS 上也不符合平台惯例。
-/// 平台分支放在此层（平台适配层），`transly-core` 保持零平台假设。
-///
-/// 迁移是必须的：术语库与翻译缓存在同一个 SQLite 文件中，
-/// 不迁移就等于直接丢掉用户自建的术语。
 fn resolve_data_dir(identifier: &str) -> std::path::PathBuf {
     let (dir, is_portable) = src_tauri::storage::resolve_data_dir(identifier);
     let _ = std::fs::create_dir_all(&dir);
@@ -31,8 +23,6 @@ fn resolve_data_dir(identifier: &str) -> std::path::PathBuf {
         println!("已启用单文件便携模式，数据隔离保存在: {dir:?}");
         return dir;
     }
-    // 先迁移最老版本的目录（<父目录>/Transly），再迁移漫游目录（%APPDATA%）。
-    // 顺序有讲究：两者都存在时以更早的历史数据为准，且迁移本身不覆盖已有新库。
     match src_tauri::storage::migrate_legacy_cache(&dir) {
         Ok(true) => println!("已将旧版缓存迁移至 {dir:?}"),
         Ok(false) => {}
@@ -49,30 +39,22 @@ fn resolve_data_dir(identifier: &str) -> std::path::PathBuf {
 fn main() {
     let context = tauri::generate_context!();
 
-    // 端口可通过环境变量覆盖，便于端口被占用时自救；默认值来自 AppConfig
     let config = AppConfig::default();
     let server_port = std::env::var("TRANSLY_SERVER_PORT")
         .ok()
         .and_then(|v| v.parse::<u16>().ok())
         .unwrap_or(config.local_server_port);
 
-    // 初始化持久化翻译缓存（目录见 resolve_data_dir）
     let cache = TranslationCache::open_default(resolve_data_dir(&context.config().identifier));
 
-    // 执行一次性从系统 Keyring 迁移非敏感配置到 SQLite app_settings
-    // 迁移完成后 app_settings 会写入 __migrated_from_keyring 标记，后续启动不再重跑迁移。
-    // 注意：**服务端 Bearer Token 不在此列**，它必须留在系统凭据库（`secrets::get_or_create_server_token`
-    // 每次启动仍会读一次 Keyring），只有从不敏感配置的迁移是零开销的。
     src_tauri::storage::migrate_keyring_settings_to_db(&cache);
 
-    // 启动时将轻量缓存维护（清理超过 90 天条目，并保留最多 100,000 条）投递至后台线程，避免阻塞主线程冷启动
     let startup_cache = cache.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _ = startup_cache.cleanup_older_than_days(90);
         let _ = startup_cache.trim_to_max_items(100_000);
     });
 
-    // 初始化全局术语库并从 SQLite 加载持久化规则
     let mut initial_glossary = Glossary::new();
     if let Ok(terms) = cache.get_all_glossary_terms() {
         for (src, tgt, match_case) in terms {
@@ -81,9 +63,7 @@ fn main() {
     }
     let glossary = Arc::new(RwLock::new(initial_glossary));
 
-    // 初始化全局共享引擎池（关联本地 SQLite 缓存管理器以秒级快速加载非敏感设置）
     let pool = Arc::new(EnginePool::with_cache(cache.clone()));
-    // 获取或生成用于本地扩展通信的 Bearer Token（失败则不启动服务，杜绝固定 Token 降级）
     let token = match secrets::get_or_create_server_token() {
         Ok(t) => Some(Arc::new(RwLock::new(t))),
         Err(e) => {
@@ -98,12 +78,8 @@ fn main() {
 
     let builder = src_tauri::app_command_builder!();
 
-    // 开发期自动刷新绑定。导出逻辑与路径基准统一在 `src_tauri::export_bindings`，
-    // 不在此处再写一遍路径（相对路径会被按进程 cwd 解析，
-    // 从仓库根执行 `cargo test` / `cargo run` 时会在仓库外凭空生成文件）。
     #[cfg(debug_assertions)]
     src_tauri::export_bindings().expect("Failed to export typescript bindings");
-    // 剪贴板监听开关（从本地 SQLite 设置表加载，零系统凭据库查询开销）
     let initial_monitor = cache
         .get_setting("clipboard_monitor_enabled")
         .ok()
@@ -114,13 +90,10 @@ fn main() {
 
     let monitor_flag = clipboard_monitor_enabled.clone();
 
-    // 划词自触发抑制标志与跨入口请求 ID 计数器
-    // 注意：selection_flag 不可 .manage()，Tauri 按 TypeId 存 state，
-    // 与 clipboard_monitor_enabled 同为 Arc<AtomicBool> 会 panic
-    let selection_flag = Arc::new(AtomicBool::new(false));
+    // Tauri 按 TypeId 存 state，不可与 clipboard_monitor_enabled 同类型重复 .manage()
+    let selection_flag = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let request_counter = Arc::new(AtomicU64::new(0));
 
-    // 缓存状态协调器（从本地 SQLite 设置表读取初始开关，纳入 generation 版本控制）
     let initial_cache_enabled = cache
         .get_setting("cache_enabled")
         .ok()
@@ -133,11 +106,9 @@ fn main() {
 
     let pairing_manager = Arc::new(src_tauri::server::pairing::PairingManager::new());
 
-    // 截图翻译会话状态。必须 newtype（Tauri 按 TypeId 存 state，同类型重复 manage 会 panic），
-    // 且以 Arc 共享给自定义 URI 协议的闭包。
+    // Tauri 按 TypeId 存 state，ScreenshotSession 为独立 newtype，且以 Arc 共享给自定义协议闭包
     let screenshot_session = Arc::new(src_tauri::overlay::ScreenshotSession::default());
 
-    // 克隆传递给 setup 内部异步启动
     let server_token = token.clone();
     let clipboard_token = token.clone();
     let server_cache = cache.clone();
@@ -181,12 +152,10 @@ fn main() {
         }))
         .manage(token.unwrap_or_else(|| Arc::new(RwLock::new(String::new()))))
         .manage(Arc::clone(&screenshot_session))
-        // 冻结帧走自定义协议而非 IPC：4K 帧约 33MB，走 IPC 需 base64 再 JSON.parse，
-        // JS 堆峰值可达图像 3 倍。session_id 不匹配即 404，防陈旧窗口读到新会话图。
+        // 冻结帧走自定义协议以避开 IPC base64/JSON 开销；session_id 不匹配返回 404
         .register_uri_scheme_protocol("translyshot", {
             let shot_session = Arc::clone(&screenshot_session);
             move |_ctx, request| {
-                // 路径形如 `/{session_id}/base.png`
                 let session_id = request
                     .uri()
                     .path()
@@ -238,11 +207,9 @@ fn main() {
                 },
             );
 
-            // 在正确的 Tauri async_runtime 上下文中启动本地 HTTP 服务（仅在成功生成安全 Token 时启动）
             match server_token {
                 Some(token_val) => {
                     tauri::async_runtime::spawn(async move {
-                        // bind 成功即上报就绪：serve 正常只在出错时返回
                         let listening_slot = status_slot.clone();
                         let result = server::start_server(
                             server_port,
@@ -257,8 +224,6 @@ fn main() {
                         )
                         .await;
                         if let Err(e) = result {
-                            // 端口被占用是最常见的失败原因，用户必须看得到，
-                            // 否则只能看到扩展端“桌面端未运行”而无法自查
                             eprintln!("本地 HTTP 服务启动失败: {e}");
                             status_slot.set(commands::ServerStatus::Failed {
                                 reason: format!("本地扩展服务未能启动（端口 {server_port}）：{e}"),
@@ -273,7 +238,6 @@ fn main() {
                 }
             }
 
-            // 注册全局快捷键（直接从本地 SQLite 设置读取，零凭据库阻塞）
             let active_shortcut = cache
                 .get_setting("custom_shortcut")
                 .ok()
@@ -293,8 +257,6 @@ fn main() {
             let counter = request_counter.clone();
             let selection_slot = shortcut_status_slot.clone();
             let selection_accel = active_shortcut.clone();
-            // 注册失败必须可见：`Alt+Shift+D` 极易被其他软件占用，
-            // 静默丢弃会让用户看到「划词功能莫名其妙不工作」且毫无线索。
             let selection_reg = app.global_shortcut().on_shortcut(
                 active_shortcut.as_str(),
                 move |_app, _shortcut, event| {
@@ -352,9 +314,6 @@ fn main() {
                 }
             }
 
-            // 第三个快捷键：截图翻译。
-            // 既有两份**保持原样**（其回滚与竞态逻辑是历史踩坑的产物，动它们风险大于收益），
-            // 本份只沿用同一个四段式骨架。
             let active_screenshot_shortcut = cache
                 .get_setting("custom_screenshot_shortcut")
                 .ok()
@@ -389,7 +348,6 @@ fn main() {
                 }
             }
 
-            // 启动后台剪贴板变动监听任务
             let clip_handle = app.handle().clone();
             let flag = monitor_flag.clone();
             let clip_sel_flag = selection_flag.clone();
@@ -403,28 +361,34 @@ fn main() {
                 let last_clipboard = std::sync::Mutex::new(String::new());
                 loop {
                     if !flag.load(Ordering::Relaxed) {
-                        // 禁用监听时降频休眠，避免持续产生无意义的空唤醒与 CPU 消耗
                         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                         continue;
                     }
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                    // 划词模拟复制期间不自触发，防止同一段文本翻译两次、浮窗弹两次
                     if src_tauri::clipboard_gate::is_selection_in_progress(&clip_sel_flag) {
                         continue;
                     }
                     let Ok(curr) = clip_handle.clipboard().read_text() else {
                         continue;
                     };
-                    // 去重 + 最短长度门槛：相同内容或过短内容不重复打扰
+                    let trimmed = curr.trim();
+                    if trimmed.chars().count() < 2
+                        || last_clipboard
+                            .lock()
+                            .map(|g| *g == trimmed)
+                            .unwrap_or(false)
+                    {
+                        continue;
+                    }
                     let token_snapshot = match &clip_token {
                         Some(token) => token.read().await.clone(),
                         None => String::new(),
                     };
-                     if !src_tauri::clipboard_gate::should_emit_excluding(
-                         &last_clipboard,
-                         &curr,
-                         Some(token_snapshot.as_str()),
-                     ) {
+                    if !src_tauri::clipboard_gate::should_emit_excluding(
+                        &last_clipboard,
+                        &curr,
+                        Some(token_snapshot.as_str()),
+                    ) {
                         continue;
                     }
                     let rid = clip_counter.fetch_add(1, Ordering::SeqCst);
@@ -433,7 +397,7 @@ fn main() {
                         source: "clipboard",
                         request_id: rid,
                     };
-                    // 先暂存再广播：浮窗未就绪时靠主动拉取兜底
+                    // 先入队再广播，防止浮窗 webview 尚未就绪时丢失事件
                     if clip_pending.push(req.clone()) {
                         eprintln!("浮窗请求队列已满，丢弃最旧请求");
                     }
@@ -441,13 +405,11 @@ fn main() {
                         place_float_near_cursor(&float_win);
                         let _ = float_win.show();
                         let _ = float_win.set_focus();
-                        // 同上：仅投递给浮窗，避免主窗口重复翻译
                         let _ = float_win.emit_to("float", "float-translate", req);
                     }
                 }
             });
 
-            // 构建系统托盘菜单（支持根据语言偏好国际化）
             let is_en = cache
                 .get_setting("transly_locale")
                 .ok()
@@ -538,12 +500,9 @@ fn main() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // 点击关闭按钮时隐藏窗口常驻托盘，不中断后台服务
                 api.prevent_close();
                 let _ = window.hide();
             } else if let WindowEvent::Focused(false) = event {
-                // 悬浮迷你窗在失去焦点时自动隐藏收起；但翻译中/错误态下粘滞，
-                // 否则错误提示与重试按钮来不及点击
                 let is_sticky = window
                     .state::<Arc<commands::FloatSticky>>()
                     .0

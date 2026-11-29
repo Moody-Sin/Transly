@@ -7,7 +7,6 @@ use sha2::{Digest, Sha256};
 
 use crate::Result;
 
-/// 翻译历史单条记录（对外暴露给 UI 的只读视图）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 pub struct CacheEntry {
     pub cache_key: String,
@@ -23,6 +22,7 @@ struct L1Cache {
     map: std::collections::HashMap<String, (String, u64)>,
     order: std::collections::VecDeque<(String, u64)>,
     next_seq: u64,
+    epoch: u64,
     capacity: usize,
 }
 
@@ -32,6 +32,7 @@ impl L1Cache {
             map: std::collections::HashMap::with_capacity(capacity),
             order: std::collections::VecDeque::with_capacity(capacity),
             next_seq: 0,
+            epoch: 0,
             capacity,
         }
     }
@@ -104,11 +105,6 @@ enum CacheBackend {
     File {
         writer: Mutex<Connection>,
         reader: Mutex<Connection>,
-        /// 数据库文件路径，供大体量导出开启独立只读连接。
-        ///
-        /// 导出会持续数秒并伴随磁盘 I/O，若复用共享 `reader`（全局唯一互斥锁），
-        /// 期间所有缓存查询、划词查词与插件整页翻译都会被阻塞。
-        /// WAL 模式下独立只读连接与主连接互不干扰，故专门保留此路径。
         path: std::path::PathBuf,
     },
     Memory {
@@ -155,13 +151,11 @@ impl TranslationCache {
             "#,
         )?;
 
-        // 针对旧版本（v0.1 / v0.2）SQLite 文件执行幂等迁移，补充缺失的 match_case 列
         let _ = writer.execute(
             "ALTER TABLE glossary ADD COLUMN match_case INTEGER NOT NULL DEFAULT 1",
             [],
         );
 
-        // 读连接独立打开，专供高频非阻塞并发查询（WAL 模式下完全不阻塞写操作）
         let reader = Connection::open_with_flags(
             p,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -220,20 +214,11 @@ impl TranslationCache {
         })
     }
 
-    /// 在指定应用数据目录下打开持久化缓存，失败时依次回退到内存缓存。
     pub fn open_default(data_dir: impl AsRef<Path>) -> Arc<Self> {
         let p = data_dir.as_ref();
         let _ = std::fs::create_dir_all(p);
         let cache = Self::new(p.join("cache.db"))
-            .or_else(|_| Self::in_memory())
-            .unwrap_or_else(|_| Self {
-                backend: CacheBackend::Memory {
-                    conn: Mutex::new(
-                        Connection::open_in_memory().expect("内存耗尽，无法建立内存缓存连接"),
-                    ),
-                },
-                l1: Mutex::new(L1Cache::new(4096)),
-            });
+            .unwrap_or_else(|_| Self::in_memory().expect("内存耗尽，无法建立内存缓存连接"));
         Arc::new(cache)
     }
 
@@ -281,7 +266,6 @@ impl TranslationCache {
 
     pub fn generate_key(text: &str, source_lang: &str, target_lang: &str, engine: &str) -> String {
         let mut hasher = Sha256::new();
-        // 使用明确的长度前缀编码，杜绝字段含冒号或分隔符碰撞
         hasher.update((text.len() as u64).to_le_bytes());
         hasher.update(text.as_bytes());
         hasher.update((source_lang.len() as u64).to_le_bytes());
@@ -301,10 +285,12 @@ impl TranslationCache {
         engine: &str,
     ) -> Result<Option<String>> {
         let key = Self::generate_key(text, source_lang, target_lang, engine);
+        let mut read_epoch = None;
         if let Ok(mut guard) = self.l1.lock() {
             if let Some(hit) = guard.get(&key) {
                 return Ok(Some(hit));
             }
+            read_epoch = Some(guard.epoch);
         }
 
         let db_res = self.with_reader(|conn| {
@@ -321,24 +307,27 @@ impl TranslationCache {
             }
         })?;
 
-        if let Some(ref val) = db_res {
+        if let (Some(ref val), Some(expected_epoch)) = (&db_res, read_epoch) {
             if let Ok(mut guard) = self.l1.lock() {
-                guard.insert(key, val.clone());
+                if guard.epoch == expected_epoch {
+                    guard.insert(key, val.clone());
+                }
             }
         }
 
         Ok(db_res)
     }
 
-    /// 批量按 keys 读取翻译缓存（优先 L1 内存直出，未命中部分单次批量 SQL IN 查询并写回 L1）
     pub fn get_by_keys(
         &self,
         keys: &[String],
     ) -> Result<std::collections::HashMap<String, String>> {
         let mut result = std::collections::HashMap::with_capacity(keys.len());
         let mut missing_keys = Vec::new();
+        let mut read_epoch = None;
 
         if let Ok(mut guard) = self.l1.lock() {
+            read_epoch = Some(guard.epoch);
             for k in keys {
                 if let Some(val) = guard.get(k) {
                     result.insert(k.clone(), val);
@@ -376,9 +365,13 @@ impl TranslationCache {
             Ok(())
         })?;
 
-        if let Ok(mut guard) = self.l1.lock() {
-            for (k, v) in fetched_from_db {
-                guard.insert(k, v);
+        if let Some(expected_epoch) = read_epoch {
+            if let Ok(mut guard) = self.l1.lock() {
+                if guard.epoch == expected_epoch {
+                    for (k, v) in fetched_from_db {
+                        guard.insert(k, v);
+                    }
+                }
             }
         }
 
@@ -400,9 +393,6 @@ impl TranslationCache {
             .unwrap_or_default()
             .as_secs() as i64;
 
-        // 必须先落库成功再更新 L1：若先写内存，SQLite 写入失败时
-        // L1 会残留一条永不持久化的脏数据，后续读取命中它而数据库里根本没有，
-        // 造成「重启后译文凭空消失」的诡异现象。
         self.with_writer(|conn| {
             conn.execute(
                 r#"
@@ -422,7 +412,6 @@ impl TranslationCache {
         Ok(())
     }
 
-    /// 在单个显式事务中批量保存或更新翻译缓存，大幅降低磁盘 I/O 争用与锁开销
     pub fn set_batch<'a, I>(&self, entries: I) -> Result<()>
     where
         I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str, &'a str)>,
@@ -438,8 +427,6 @@ impl TranslationCache {
             .unwrap_or_default()
             .as_secs() as i64;
 
-        // 事务提交成功之后才允许更新 L1（原因同 `set`）。
-        // 此处按引用遍历 items，以便事务成功后还能再遍历一次写入 L1。
         self.with_writer(|conn| {
             let tx = conn.transaction()?;
             {
@@ -478,34 +465,31 @@ impl TranslationCache {
         Ok(())
     }
 
-    /// 清理超过指定天数的过期缓存
     pub fn cleanup_older_than_days(&self, days: u32) -> Result<usize> {
-        if let Ok(mut guard) = self.l1.lock() {
-            guard.clear();
-        }
-
         let cutoff = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64
             - (days as i64 * 86400);
 
-        self.with_writer(|conn| {
+        let deleted = self.with_writer(|conn| {
             let deleted = conn.execute(
                 "DELETE FROM translation_cache WHERE created_at < ?1",
                 params![cutoff],
             )?;
             Ok(deleted)
-        })
-    }
+        })?;
 
-    /// 限制缓存总条目数，保留最新的 max_items 条（基于 created_at 索引高效删除）
-    pub fn trim_to_max_items(&self, max_items: usize) -> Result<usize> {
         if let Ok(mut guard) = self.l1.lock() {
             guard.clear();
+            guard.epoch = guard.epoch.wrapping_add(1);
         }
 
-        self.with_writer(|conn| {
+        Ok(deleted)
+    }
+
+    pub fn trim_to_max_items(&self, max_items: usize) -> Result<usize> {
+        let deleted = self.with_writer(|conn| {
             let deleted = conn.execute(
                 r#"
                 DELETE FROM translation_cache 
@@ -518,10 +502,16 @@ impl TranslationCache {
                 params![max_items as i64],
             )?;
             Ok(deleted)
-        })
+        })?;
+
+        if let Ok(mut guard) = self.l1.lock() {
+            guard.clear();
+            guard.epoch = guard.epoch.wrapping_add(1);
+        }
+
+        Ok(deleted)
     }
 
-    /// 读取持久化保存的所有术语库规则 (source_term, target_term, match_case)
     pub fn get_all_glossary_terms(&self) -> Result<Vec<(String, String, bool)>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(
@@ -540,7 +530,6 @@ impl TranslationCache {
         })
     }
 
-    /// 持久化保存或更新术语（可指定是否区分大小写）
     pub fn set_glossary_term(&self, source: &str, target: &str, match_case: bool) -> Result<()> {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -559,7 +548,6 @@ impl TranslationCache {
         })
     }
 
-    /// 在单个显式事务中批量保存或更新术语库规则，消除逐条导入时的重复磁盘 I/O 与锁开销
     pub fn set_glossary_terms_batch<'a, I>(&self, entries: I) -> Result<usize>
     where
         I: IntoIterator<Item = (&'a str, &'a str, bool)>,
@@ -600,7 +588,6 @@ impl TranslationCache {
         })
     }
 
-    /// 删除指定术语
     pub fn delete_glossary_term(&self, source: &str) -> Result<()> {
         self.with_writer(|conn| {
             conn.execute(
@@ -611,7 +598,6 @@ impl TranslationCache {
         })
     }
 
-    /// 读取持久化应用配置（非敏感配置项）
     pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached("SELECT value FROM app_settings WHERE key = ?1")?;
@@ -624,7 +610,6 @@ impl TranslationCache {
         })
     }
 
-    /// 保存或更新持久化应用配置
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
         self.with_writer(|conn| {
             conn.execute(
@@ -638,7 +623,6 @@ impl TranslationCache {
         })
     }
 
-    /// 删除持久化应用配置
     pub fn delete_setting(&self, key: &str) -> Result<()> {
         self.with_writer(|conn| {
             conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])?;
@@ -646,15 +630,9 @@ impl TranslationCache {
         })
     }
 
-    /// 清空所有翻译缓存，并在磁盘后端执行 WAL Checkpoint 与 VACUUM 回收磁盘物理碎片
     pub fn clear_all_cache(&self) -> Result<usize> {
-        if let Ok(mut guard) = self.l1.lock() {
-            guard.clear();
-        }
-
-        self.with_writer(|conn| {
+        let deleted = self.with_writer(|conn| {
             let deleted = conn.execute("DELETE FROM translation_cache", [])?;
-            // 对文件数据库执行空间物理整理与 WAL 日志截断：先 VACUUM 重整表空间，再截断 WAL
             if matches!(self.backend, CacheBackend::File { .. }) {
                 let _ = conn.execute_batch(
                     r#"
@@ -664,10 +642,16 @@ impl TranslationCache {
                 );
             }
             Ok(deleted)
-        })
+        })?;
+
+        if let Ok(mut guard) = self.l1.lock() {
+            guard.clear();
+            guard.epoch = guard.epoch.wrapping_add(1);
+        }
+
+        Ok(deleted)
     }
 
-    /// 按时间倒序分页读取翻译历史（最近优先）。
     pub fn list_recent(&self, limit: u32, offset: u32) -> Result<Vec<CacheEntry>> {
         self.with_reader(|conn| {
             let mut stmt = conn.prepare_cached(
@@ -699,7 +683,6 @@ impl TranslationCache {
         })
     }
 
-    /// 根据关键词模糊检索翻译历史（匹配原文或译文）
     pub fn search(&self, keyword: &str, limit: u32, offset: u32) -> Result<Vec<CacheEntry>> {
         let trimmed = keyword.trim();
         if trimmed.is_empty() {
@@ -707,9 +690,6 @@ impl TranslationCache {
         }
 
         self.with_reader(|conn| {
-            // LIKE 的 `%` / `_` 是通配符，用户输入的关键词若原样拼接会被当作模式：
-            // 搜 "al_ha" 会误命中 "alXha"，搜 "100%pct" 中的 % 会匹配任意字符。
-            // 搜索技术文档时 snake_case 标识符极常见，必须转义并声明 ESCAPE 字符。
             let escaped: String = trimmed
                 .chars()
                 .flat_map(|c| match c {
@@ -750,19 +730,21 @@ impl TranslationCache {
         })
     }
 
-    /// 按 `cache_key` 删除单条翻译历史。返回是否确实删除了记录。
     pub fn delete_entry(&self, cache_key: &str) -> Result<bool> {
-        if let Ok(mut guard) = self.l1.lock() {
-            guard.remove(cache_key);
-        }
-
-        self.with_writer(|conn| {
+        let deleted = self.with_writer(|conn| {
             let deleted = conn.execute(
                 "DELETE FROM translation_cache WHERE cache_key = ?1",
                 params![cache_key],
             )?;
             Ok(deleted > 0)
-        })
+        })?;
+
+        if let Ok(mut guard) = self.l1.lock() {
+            guard.remove(cache_key);
+            guard.epoch = guard.epoch.wrapping_add(1);
+        }
+
+        Ok(deleted)
     }
 }
 

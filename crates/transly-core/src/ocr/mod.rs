@@ -25,13 +25,9 @@ pub enum OcrErrorKind {
     NoLanguagePack,
     EmptyText,
     UnsupportedPlatform,
-    /// 缺少必要的系统组件或外部工具（如 Linux 未安装 tesseract）
     ToolMissing,
-    /// 屏幕捕获失败（受保护窗口、显示器休眠、系统限制）
     CaptureFailed,
-    /// 系统未授予屏幕录制/捕获权限
     PermissionDenied,
-    /// 图像或选区超出处理预算
     TooLarge,
     Internal,
 }
@@ -66,9 +62,6 @@ impl OcrErrorDto {
     }
 
     pub fn unsupported_platform() -> Self {
-        // Linux 已通过外呼 tesseract 提供 OCR（见 `src-tauri/src/ocr/` 的 linux 分支），
-        // 旧文案「暂未支持平台原生 OCR」在 Linux 上不会出现——该平台走 tool_missing
-        // 与 unsupported_platform(Wayland) 两条路径，故此处仅覆盖 Win/mac 之外的系统。
         #[cfg(target_os = "linux")]
         let msg = "当前 Linux 会话不支持屏幕捕获（Wayland 下无法保证覆盖窗置顶），请改用『识别剪贴板图片』";
         #[cfg(not(target_os = "linux"))]
@@ -77,14 +70,10 @@ impl OcrErrorDto {
         Self::new(OcrErrorKind::UnsupportedPlatform, msg)
     }
 
-    /// Wayland 会话下的截图能力降级提示。
-    ///
-    /// 刻意不写「暂未支持」：那会误导用户以为永远不行。必须给出可执行的替代路径。
     pub fn wayland_unsupported() -> Self {
         Self::wayland_unsupported_with_desktop(None)
     }
 
-    /// Wayland 会话下的截图能力降级提示（支持附带当前桌面环境说明）。
     pub fn wayland_unsupported_with_desktop(desktop: Option<&str>) -> Self {
         let msg = match desktop.map(|s| s.trim()).filter(|s| !s.is_empty()) {
             Some(d) => format!(
@@ -97,7 +86,6 @@ impl OcrErrorDto {
         Self::new(OcrErrorKind::UnsupportedPlatform, msg)
     }
 
-    /// 缺少外部 OCR 工具（如 Linux 未安装 tesseract），必须给出可执行的安装指引。
     pub fn tool_missing(tool: &str, hint: impl Into<String>) -> Self {
         Self::new(
             OcrErrorKind::ToolMissing,
@@ -105,13 +93,11 @@ impl OcrErrorDto {
         )
     }
 
-    /// 屏幕捕获失败（受保护窗口、DRM 内容、显示器休眠等系统级限制）。
     pub fn capture_failed(msg: impl Into<String>) -> Self {
         Self::new(OcrErrorKind::CaptureFailed, msg)
     }
 
-    /// 未授予屏幕录制权限。文案须说明「授权后需重启应用」——macOS 的 TCC
-    /// 权限在进程存活期内不会重新生效。
+    /// macOS TCC 权限在进程存活期内不会重新生效，授权后须重启应用。
     pub fn permission_denied() -> Self {
         Self::new(
             OcrErrorKind::PermissionDenied,
@@ -119,7 +105,6 @@ impl OcrErrorDto {
         )
     }
 
-    /// 图像或选区超出处理预算。
     pub fn too_large() -> Self {
         Self::new(OcrErrorKind::TooLarge, "所选区域过大，请缩小范围后重试")
     }
@@ -129,7 +114,6 @@ impl OcrErrorDto {
     }
 }
 
-/// 构建去重候选识别语言列表（优先对齐源语言预期，兼顾中英双向与系统语言包）
 pub fn build_candidate_languages(target_lang: &str) -> Vec<&'static str> {
     let clean = target_lang.trim().to_lowercase();
     let is_target_zh = clean == "zh"
@@ -152,14 +136,12 @@ pub fn build_candidate_languages(target_lang: &str) -> Vec<&'static str> {
             }
         }
     } else if is_target_zh {
-        // 目标是中文：优先英文与系统语言，后验中文语言包兜底
         for cand in ["en-US", "system", "zh-Hans-CN", "zh-CN"] {
             if !list.contains(&cand) {
                 list.push(cand);
             }
         }
     } else {
-        // 目标是非中文：优先中文与系统语言，后验英文语言包兜底
         for cand in ["zh-Hans-CN", "zh-CN", "system", "en-US"] {
             if !list.contains(&cand) {
                 list.push(cand);
@@ -169,23 +151,13 @@ pub fn build_candidate_languages(target_lang: &str) -> Vec<&'static str> {
     list
 }
 
-/// 原地将 RGBA8 像素切片转换为 BGRA8 字节序，避免额外全量堆分配与内存放大
 pub fn rgba_to_bgra_in_place(buf: &mut [u8]) {
     for chunk in buf.as_chunks_mut::<4>().0 {
         chunk.swap(0, 2);
     }
 }
 
-/// 原地将 `BGRX`（每像素 4 字节，X 为无意义填充）重排为 `RGBA8`。
-///
-/// 屏幕捕获的三个后端给出的都是「每像素 4 字节、低位在前」的 BGR 序缓冲：
-/// Linux xcb `GetImage`（24/32 位色深）、Windows GDI `GetDIBits`（BGRA32）、
-/// macOS `CGDisplayCreateImage`（BGRA32 / premultipliedFirst）。它们的第 4 字节
-/// 是填充或恒为不透明的 alpha，**不是**可直接沿用的透明度；不改写第 4 字节时
-/// `RgbaImage` 会得到一张 alpha=0 的全透明图（PNG 看起来是全黑/全透明）。
-///
-/// 与 [`rgba_to_bgra_in_place`] 对称：只交换 R/B 并补上不透明 alpha，
-/// 不引入额外的全量堆分配。
+/// Linux xcb `GetImage`、Windows GDI `GetDIBits`、macOS `CGDisplayCreateImage` 返回的均为低位在前 BGRX，第 4 字节为填充或非独立透明度，需重排并置为 255。
 pub fn bgrx_to_rgba_in_place(buf: &mut [u8]) {
     for chunk in buf.as_chunks_mut::<4>().0 {
         chunk.swap(0, 2);
@@ -193,20 +165,13 @@ pub fn bgrx_to_rgba_in_place(buf: &mut [u8]) {
     }
 }
 
-/// 剪贴板位图可接受的像素总量上限（宽 × 高）。
-///
-/// 平台层在做任何全量像素拷贝之前必须先用它把关：RGBA 每像素 4 字节，
-/// 4000 万像素即约 1.6 亿字节，再叠加缩放中间缓冲仍在可控范围；
-/// 而剪贴板位图的尺寸完全由放入它的程序决定，无上限校验时
-/// 一张 20000×20000 的图（1.6 GB）足以打爆进程内存。
+/// 限制剪贴板位图最大像素数，防止恶意或超大位图在拷贝时耗尽内存。
 pub const MAX_OCR_SOURCE_PIXELS: u64 = 40_000_000;
 
-/// 判断位图尺寸是否在可处理范围内。
 pub fn is_within_ocr_pixel_budget(w: u32, h: u32) -> bool {
     u64::from(w) * u64::from(h) <= MAX_OCR_SOURCE_PIXELS
 }
 
-/// 等比下采样计算：保证宽高均不大于 max_dim（防卫 Windows OCR 上限抛错）
 pub fn clamp_dimensions(w: u32, h: u32, max_dim: u32) -> (u32, u32) {
     let max_side = w.max(h);
     if max_side <= max_dim || max_side == 0 {
@@ -282,13 +247,8 @@ mod tests {
         assert_eq!(buf, vec![30, 20, 10, 255, 60, 50, 40, 200]);
     }
 
-    /// 关键回归：BGRX → RGBA 必须交换 R/B，且把填充字节改写为不透明 alpha。
-    ///
-    /// 这两处缺陷在灰度 UI 上肉眼均不可察觉：漏交换会得到「红蓝互换」的
-    /// 冻结帧，漏写 alpha 会让整张图透明。两个断言分别钉住这两点。
     #[test]
     fn test_bgrx_to_rgba_in_place_swizzle() {
-        // 纯红 BGRX → 纯红 RGBA；第 4 字节是填充 0，必须变成 255
         let mut buf = vec![10, 20, 30, 0, 40, 50, 60, 0];
         bgrx_to_rgba_in_place(&mut buf);
         assert_eq!(
@@ -296,7 +256,6 @@ mod tests {
             vec![30, 20, 10, 255, 60, 50, 40, 255],
             "B/R 未交换或填充字节未改写为不透明 alpha"
         );
-        // 非 4 字节对齐的尾部必须原样保留，不能被吞掉
         let mut tail = vec![1, 2, 3, 0, 9, 9];
         bgrx_to_rgba_in_place(&mut tail);
         assert_eq!(tail, vec![3, 2, 1, 255, 9, 9]);
@@ -314,17 +273,14 @@ mod tests {
         assert_eq!(nh, 1300);
     }
 
-    /// 回归：剪贴板超大位图必须在任何全量像素拷贝之前被拦下。
-    /// 无此校验时 20000×20000 的图会在 `to_vec()` 处申请 1.6 GB。
     #[test]
     fn test_ocr_pixel_budget_rejects_oversized_bitmap() {
         assert!(is_within_ocr_pixel_budget(800, 600));
-        assert!(is_within_ocr_pixel_budget(4000, 4000)); // 恰好 1600 万
-        assert!(is_within_ocr_pixel_budget(6324, 6324)); // ≈3999 万，仍在预算内
+        assert!(is_within_ocr_pixel_budget(4000, 4000));
+        assert!(is_within_ocr_pixel_budget(6324, 6324));
 
-        assert!(!is_within_ocr_pixel_budget(20_000, 20_000)); // 4 亿像素
+        assert!(!is_within_ocr_pixel_budget(20_000, 20_000));
         assert!(!is_within_ocr_pixel_budget(100_000, 100_000));
-        // 极窄极长（截图工具常见）同样受限，防止只按单边判断被绕过
         assert!(!is_within_ocr_pixel_budget(1, 50_000_000));
     }
 }

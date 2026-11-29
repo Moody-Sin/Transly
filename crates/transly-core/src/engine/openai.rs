@@ -53,7 +53,6 @@ struct BatchJsonItem {
 
 pub(crate) fn extract_json_payload(raw: &str) -> &str {
     let trimmed = raw.trim();
-    // 1. 若首尾直接为代码围栏
     if let Some(rest) = trimmed.strip_prefix("```json") {
         if let Some(inner) = rest.strip_suffix("```") {
             return inner.trim();
@@ -64,7 +63,6 @@ pub(crate) fn extract_json_payload(raw: &str) -> &str {
             return inner.trim();
         }
     }
-    // 2. 检查文本内部是否包含代码围栏
     if let Some(start) = trimmed.find("```json") {
         let after = &trimmed[start + 7..];
         if let Some(end) = after.rfind("```") {
@@ -77,7 +75,6 @@ pub(crate) fn extract_json_payload(raw: &str) -> &str {
             return after[..end].trim();
         }
     }
-    // 3. 容错：查找最外层 JSON 数组 '[' 到 ']' 避免前置或后置说明文案干扰解析
     if let (Some(first_bracket), Some(last_bracket)) = (trimmed.find('['), trimmed.rfind(']')) {
         if first_bracket <= last_bracket {
             return trimmed[first_bracket..=last_bracket].trim();
@@ -135,21 +132,11 @@ struct StreamChatCompletionResponse {
     choices: Vec<StreamChatChoice>,
 }
 
-/// 聚合批量失败的**性质**，决定是否可以安全降级为逐项翻译。
-///
-/// 区分二者是必须的：若聚合请求因鉴权失败、配额耗尽或限流（401/402/403/429）而失败，
-/// 降级为逐项并发只会把 1 次请求放大成最多 30 次（每项内部还各自重试一次），
-/// 在 429 场景下更会进一步恶化限流、招致服务商封禁 API Key 或 IP。
-/// 只有内容层的格式异常（模型没按 JSON 输出）才值得换逐项方式重试。
 enum AggregateFailure {
-    /// 致命错误：重试逐项无意义且有害，必须立即向整批返回错误。
     Fatal(Error),
-    /// 内容层格式错误：模型输出不符合约定，可降级为逐项翻译隔离故障项。
     Format,
 }
 
-/// 网络层错误（`send_with_retry` 已退避重试过一次）与序列化错误一律按致命处理：
-/// 再拆成 30 项并发重发只会放大请求量，且必然同样失败。
 impl From<reqwest::Error> for AggregateFailure {
     fn from(e: reqwest::Error) -> Self {
         AggregateFailure::Fatal(Error::Network(e))
@@ -267,7 +254,6 @@ impl OpenAIEngine {
         self.refresh_engine_id();
     }
 
-    /// 针对 DeepSeek 预设的便捷构造函数
     pub fn deepseek(api_key: impl Into<String>) -> Self {
         let mut engine = Self::new(
             api_key,
@@ -345,26 +331,10 @@ impl OpenAIEngine {
             stream: false,
         };
 
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = super::send_with_retry(1, std::time::Duration::from_millis(300), || {
-            let mut req_builder = self.client.post(&url).json(&body);
-            let key = self.api_key.trim();
-            if !key.is_empty() {
-                req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
-            } else if Self::is_local_endpoint(&self.base_url) {
-                req_builder = req_builder.header("Authorization", "Bearer ollama");
-            }
-            req_builder.send()
-        })
-        .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            return Err(AggregateFailure::Fatal(Error::Engine {
-                engine: self.id().to_string(),
-                message: format!("LLM API 聚合批量响应错误 ({status})"),
-            }));
-        }
+        let resp = self
+            .send_chat_request(&body, "LLM API 聚合批量响应错误")
+            .await
+            .map_err(AggregateFailure::Fatal)?;
 
         let data: ChatCompletionResponse = resp.json().await?;
         let content = data
@@ -402,6 +372,41 @@ impl OpenAIEngine {
         }
 
         Ok(ordered_responses)
+    }
+    async fn send_chat_request(
+        &self,
+        body: &ChatCompletionRequest<'_>,
+        err_prefix: &str,
+    ) -> Result<reqwest::Response> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let resp = super::send_with_retry(1, std::time::Duration::from_millis(300), || {
+            let mut req_builder = self.client.post(&url).json(body);
+            let key = self.api_key.trim();
+            if !key.is_empty() {
+                req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
+            } else if Self::is_local_endpoint(&self.base_url) {
+                req_builder = req_builder.header("Authorization", "Bearer ollama");
+            }
+            req_builder.send()
+        })
+        .await?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_body = resp.text().await.unwrap_or_default();
+            // 上游错误体**不得**原样外传，避免密钥片段回显到用户界面与日志。
+            eprintln!(
+                "[Engine Error] {} 返回 {status}，响应体 {} 字节（内容不记录，避免密钥回显）",
+                self.id(),
+                err_body.len()
+            );
+            return Err(Error::Engine {
+                engine: self.id().to_string(),
+                message: format!("{err_prefix} ({status})"),
+            });
+        }
+
+        Ok(resp)
     }
 }
 
@@ -453,39 +458,7 @@ impl TranslateEngine for OpenAIEngine {
             stream: false,
         };
 
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = super::send_with_retry(1, std::time::Duration::from_millis(300), || {
-            let mut req_builder = self.client.post(&url).json(&body);
-            let key = self.api_key.trim();
-            if !key.is_empty() {
-                req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
-            } else if Self::is_local_endpoint(&self.base_url) {
-                req_builder = req_builder.header("Authorization", "Bearer ollama");
-            }
-            req_builder.send()
-        })
-        .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
-            // 上游错误体**不得**原样外传。
-            //
-            // OpenAI 兼容网关的 401 响应形如
-            // `{"error":{"message":"Incorrect API key provided: sk-proj-XXXX..."}}`，
-            // 即上游会回显密钥前缀。该字符串会一路进入扩展页面 DOM、Tauri 前端状态
-            // 与任何记录 message 的日志，等于把密钥片段泄露到用户界面与日志里。
-            // 因此只保留可诊断的状态码，响应体内容不落任何日志。
-            eprintln!(
-                "[Engine Error] {} 返回 {status}，响应体 {} 字节（内容不记录，避免密钥回显）",
-                self.id(),
-                err_body.len()
-            );
-            return Err(Error::Engine {
-                engine: self.id().to_string(),
-                message: format!("LLM API 响应错误 ({status})"),
-            });
-        }
+        let resp = self.send_chat_request(&body, "LLM API 响应错误").await?;
 
         let data: ChatCompletionResponse = resp.json().await?;
         if let Some(choice) = data.choices.into_iter().next() {
@@ -547,32 +520,7 @@ impl TranslateEngine for OpenAIEngine {
             stream: true,
         };
 
-        let url = format!("{}/chat/completions", self.base_url);
-        let resp = super::send_with_retry(1, std::time::Duration::from_millis(300), || {
-            let mut req_builder = self.client.post(&url).json(&body);
-            let key = self.api_key.trim();
-            if !key.is_empty() {
-                req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
-            } else if Self::is_local_endpoint(&self.base_url) {
-                req_builder = req_builder.header("Authorization", "Bearer ollama");
-            }
-            req_builder.send()
-        })
-        .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_body = resp.text().await.unwrap_or_default();
-            eprintln!(
-                "[Engine Error] {} 返回 {status}，响应体 {} 字节（内容不记录，避免密钥回显）",
-                self.id(),
-                err_body.len()
-            );
-            return Err(Error::Engine {
-                engine: self.id().to_string(),
-                message: format!("LLM API 响应错误 ({status})"),
-            });
-        }
+        let resp = self.send_chat_request(&body, "LLM API 响应错误").await?;
 
         use futures::StreamExt;
         let mut stream = resp.bytes_stream();
@@ -585,15 +533,14 @@ impl TranslateEngine for OpenAIEngine {
             let bytes = item?;
             byte_buffer.extend_from_slice(&bytes);
 
-            // 逐行解析 SSE 数据帧，保持 O(n) 的单趟扫描与单次内存缩容，杜绝每行重复 drain。
-            // 末尾未闭合的残余字节保留在 byte_buffer 中，留待下个 TCP 报文/分包抵达后拼成完整行。
+            // 末尾未闭合的残余字节保留在 byte_buffer 中，等下一个 TCP 分包补齐成完整行。
             let mut cursor = 0;
             while let Some(relative_nl) = byte_buffer[cursor..].iter().position(|&b| b == b'\n') {
                 let newline_pos = cursor + relative_nl;
                 let line_bytes = &byte_buffer[cursor..newline_pos];
                 cursor = newline_pos + 1;
 
-                // 移除 CRLF 尾部 \r
+                // SSE 规定以 CRLF 分行，尾部的 \r 不属于数据
                 let line_trimmed = if line_bytes.ends_with(b"\r") {
                     &line_bytes[..line_bytes.len() - 1]
                 } else {
@@ -604,7 +551,7 @@ impl TranslateEngine for OpenAIEngine {
                     continue;
                 }
 
-                // 安全 UTF-8 解析：由于单行以 \n 严格切分，完整的 SSE 文本行必定自包含 UTF-8 字符边界
+                // 已按 \n 切分，完整行必然落在 UTF-8 字符边界上
                 let line = match std::str::from_utf8(line_trimmed) {
                     Ok(s) => s.trim(),
                     Err(_) => {
@@ -632,7 +579,8 @@ impl TranslateEngine for OpenAIEngine {
                                 on_chunk(&content);
                                 full_text.push_str(&content);
                             }
-                        } else if let Some(reasoning) = choice.delta.reasoning_content {
+                        }
+                        if let Some(reasoning) = choice.delta.reasoning_content {
                             if !reasoning.is_empty() {
                                 reasoning_text.push_str(&reasoning);
                             }
@@ -641,13 +589,11 @@ impl TranslateEngine for OpenAIEngine {
                 }
             }
 
-            // 单趟结束后一次性移走已消费的完整行字节，保留末尾未闭合的残余分包字节
             if cursor > 0 {
                 byte_buffer.drain(..cursor);
             }
         }
 
-        // 处理流结束时若存在未带末尾换行的最后一行残余数据帧
         if !byte_buffer.is_empty() && !saw_done {
             let line_trimmed = if byte_buffer.ends_with(b"\r") {
                 &byte_buffer[..byte_buffer.len() - 1]
@@ -670,7 +616,8 @@ impl TranslateEngine for OpenAIEngine {
                                     on_chunk(&content);
                                     full_text.push_str(&content);
                                 }
-                            } else if let Some(reasoning) = choice.delta.reasoning_content {
+                            }
+                            if let Some(reasoning) = choice.delta.reasoning_content {
                                 if !reasoning.is_empty() {
                                     reasoning_text.push_str(&reasoning);
                                 }
@@ -684,7 +631,7 @@ impl TranslateEngine for OpenAIEngine {
             byte_buffer.clear();
         }
 
-        // 流必须以 [DONE] 正常结束，否则视为截断：不能把半截译文当成功结果缓存
+        // 未收到 [DONE] 即视为截断，半截译文不得当作成功结果
         if !saw_done {
             return Err(Error::Engine {
                 engine: self.id().to_string(),
@@ -726,34 +673,20 @@ impl TranslateEngine for OpenAIEngine {
             return vec![self.translate(&requests[0]).await];
         }
 
-        // 优先尝试单次聚合批量 Prompting 优化（消除 90%+ 网络往返与 Token 浪费）。
-        //
-        // 失败时**不能**无差别回退逐项：聚合若因鉴权失效、额度耗尽或限流失败，
-        // 拆成 30 项并发重发会把 1 次请求放大成最多 61 次（每项内部还各自退避重试一次），
-        // 在 429 场景下更会加剧限流、招致服务商封禁 API Key 或 IP。
-        // 因此只有内容层格式异常才降级，致命错误直接向整批返回。
+        // 聚合调用把 30 项请求压成 1 次往返。聚合若因鉴权、额度或限流失败，
+        // 逐项重发会把 1 次请求放大成数十次，429 场景下会加剧限流甚至导致 Key 或 IP 被封禁。
+        // 因此只有内容层格式异常才降级逐项，致命错误直接按整批返回。
         let aggregate = self.try_translate_batch_aggregated(requests).await;
         match aggregate {
             Ok(aggregated) => return aggregated.into_iter().map(Ok).collect(),
             Err(AggregateFailure::Fatal(e)) => {
-                // 整批同一原因失败：逐项重试只会放大请求量且必然同样失败。
-                // 错误不可 Clone，故逐项构造同一语义的错误（保留原始 message 供 UI 展示）。
-                let message = e.to_string();
                 return (0..requests.len())
-                    .map(|_| {
-                        Err(Error::Engine {
-                            engine: self.id().to_string(),
-                            message: message.clone(),
-                        })
-                    })
+                    .map(|_| Err(e.clone_for_batch()))
                     .collect();
             }
-            Err(AggregateFailure::Format) => {
-                // 模型没按约定输出 JSON：降级为逐项翻译，隔离出真正有问题的项
-            }
+            Err(AggregateFailure::Format) => {}
         }
 
-        // 容错降级：逐项并发隔离翻译
         use futures::stream::{self, StreamExt};
         let concurrency = 5;
         let futures: Vec<_> = requests
@@ -848,7 +781,6 @@ mod tests {
         let business = literary.with_style(TranslationStyle::Business);
         assert!(business.id().starts_with("openai:gpt-4o-mini:business:"));
 
-        // 验证配合 TranslationCache 时不同风格产生不同的缓存键并隔离命中
         let cache = crate::TranslationCache::in_memory().unwrap();
         let general_engine = OpenAIEngine::new("key", None, None);
         let academic_engine =
@@ -858,12 +790,10 @@ mod tests {
             .set("hello", "你好（通用）", "en", "zh-CN", general_engine.id())
             .unwrap();
 
-        // 学术风格查询同一词句不应命中通用缓存
         let hit_academic =
             crate::lookup_cache_with_fallback(&cache, &academic_engine, "hello", "en", "zh-CN");
         assert_eq!(hit_academic, None, "学术风格不应误命中通用风格缓存");
 
-        // 写入学术缓存后，各自能独立命中
         cache
             .set("hello", "您好（学术）", "en", "zh-CN", academic_engine.id())
             .unwrap();
@@ -887,7 +817,7 @@ mod tests {
         assert!(OpenAIEngine::is_local_endpoint("http://localhost:11434/v1"));
         assert!(OpenAIEngine::is_local_endpoint("http://127.0.0.1:11434/v1"));
         assert!(OpenAIEngine::is_local_endpoint("http://[::1]:11434/v1"));
-        // 伪装与恶意子域名必须严格被识别为非本地端点
+        // 恶意构造的域名必须被识别为非本地端点，否则会绕过 API Key 校验
         assert!(!OpenAIEngine::is_local_endpoint(
             "http://localhost.evil.com:11434"
         ));
@@ -934,15 +864,8 @@ mod tests {
         assert!(business_prompt.contains("professional, polite, and executive business tone"));
     }
 
-    /// 回归：致命错误（401/429 等）绝不可降级为逐项并发翻译。
-    ///
-    /// 复现的缺陷：旧实现在聚合失败时无差别回退逐项并发（并发度 5，每项内部还各自
-    /// 退避重试一次），把 1 次请求放大为最多 30 项 × 2 = 61 次 HTTP 请求。
-    /// 若失败原因是 429 限流，进一步倾泻请求会加剧限流，可能导致 API Key 或 IP 被封禁。
-    ///
-    /// 判定必须**统计真实 HTTP 请求数**：仅断言「结果都是 Err」无法区分两条路径
-    /// （无 Key 等场景下逐项翻译同样不会发请求），那样的测试对缺陷毫无拦截力。
-    /// 这里启动一个返回 429 的本地桩服务，直接数它被调用了多少次。
+    /// 致命聚合失败不得降级为逐项并发：否则 1 次 429 会放大成数十次请求，
+    /// 招致更严重的限流甚至封禁 API Key 或 IP。
     #[tokio::test]
     async fn test_fatal_aggregate_failure_does_not_fan_out_to_per_item_requests() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -951,7 +874,6 @@ mod tests {
         let hits = Arc::new(AtomicUsize::new(0));
         let hits_srv = Arc::clone(&hits);
 
-        // 极简 HTTP 桩：任何请求一律回 429（可重试的限流状态），并计数
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("应能绑定本地回环端口");
@@ -966,7 +888,6 @@ mod tests {
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut buf = [0u8; 4096];
-                    // 读掉请求（不解析内容，只需确保客户端已发完）
                     let _ = sock.read(&mut buf).await;
                     hits.fetch_add(1, Ordering::SeqCst);
                     let body = r#"{"error":{"message":"rate limited"}}"#;
@@ -981,8 +902,6 @@ mod tests {
             }
         });
 
-        // 注意：base_url 指向本地桩，故 is_local_endpoint 为真 → 不要求 API Key，
-        // 请求会真实发出并拿到 429。
         let engine = OpenAIEngine::new(
             "",
             Some(format!("http://127.0.0.1:{}", addr.port())),
@@ -999,19 +918,16 @@ mod tests {
 
         let results = engine.translate_batch_tolerant(&requests).await;
 
-        // 结果条数必须与请求一一对应
         assert_eq!(results.len(), 10, "必须为每项返回结果");
         assert!(
             results.iter().all(|r| r.is_err()),
             "429 属致命错误，整批都应失败"
         );
 
-        // 关键断言：429 是致命错误，**不得**降级为逐项并发。
-        // 旧实现会产生 1 次聚合 + 10 项 × 2 次（含重试）= 21 次请求。
         let total = hits.load(Ordering::SeqCst);
         assert!(
             total <= 2,
-            "429 致命错误下不得降级为逐项翻译（旧实现会放大到 21 次），实际请求 {total} 次"
+            "429 致命错误下不得降级为逐项翻译，实际请求 {total} 次"
         );
     }
 
@@ -1113,7 +1029,6 @@ mod tests {
 
     #[test]
     fn test_stream_sse_fragment_reassembly() {
-        // 模拟 TCP 分包将完整的 data 行在 JSON 字符甚至前缀中间拆开到达
         let chunks = vec![
             "data: {\"choices\":[{\"delta\":{\"c".as_bytes(),
             "ontent\":\"Hello \"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"World\"}}]}"

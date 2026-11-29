@@ -30,8 +30,6 @@ export default function FloatWindow() {
   const [copyError, setCopyError] = useState<string | null>(null)
   const [isFloatPinned, setIsFloatPinned] = useState(false)
 
-  // 跟随主窗口切换界面语言：悬浮窗是独立窗口，状态不共享，
-  // 原先 locale 直接写死 zh-CN，主窗口切成英文后浮窗仍是中文。
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== LOCALE_STORAGE_KEY) return
@@ -41,7 +39,6 @@ export default function FloatWindow() {
     return () => window.removeEventListener('storage', onStorage)
   }, [])
 
-  // 同步暗黑模式主题类名（并监听主窗口切换主题时的 localStorage 变化）
   useEffect(() => {
     const syncTheme = () => {
       const theme = parseThemePreference(localStorage.getItem('transly_theme'))
@@ -64,30 +61,30 @@ export default function FloatWindow() {
     }
   }, [])
 
-  // 浮窗卸载时停止可能的语音播放
   useEffect(() => () => stopSpeaking(), [])
 
-  // 迷你悬浮窗启动时尝试读取用户首选翻译引擎
   useEffect(() => {
+    let cancelled = false
     commands
       .getPreferredReplaceEngine()
       .then((res) => {
-        if (res.status === 'ok' && res.data) {
+        if (!cancelled && res.status === 'ok' && res.data) {
           setEngine(res.data)
         }
       })
       .catch(() => {})
+    return () => {
+      cancelled = true
+    }
   }, [])
 
   const runner = useTaskRunner(engine, targetLang, { isPinned: isFloatPinned })
-  // 同 App.tsx：runner 每次渲染都是新对象，进依赖会让 keydown 在流式翻译期
-  // 每个 chunk 都重绑一次。用 ref 取最新快照，监听只建立一次。
+  // runner 每次渲染重建，用 ref 取最新快照避免流式期间每个 chunk 重绑监听
   const runnerRef = useRef(runner)
   runnerRef.current = runner
   const { state, text: translatedText, error } = runner.snapshot
   const isTranslating = state === 'running'
 
-  // 迷你悬浮窗 Escape 键极速关闭交互与 Ctrl+S / Cmd+S 快速对转切换语言
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -96,13 +93,11 @@ export default function FloatWindow() {
           .catch((err) => console.warn('[Transly] 隐藏浮窗失败：', err))
       } else if ((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S')) {
         e.preventDefault()
-        // 对转基准以当前生效语言为准：如果是有效目标为英文，则转为中文，反之转为英文
         const currentActive = runnerRef.current.snapshot.effectiveTargetLang || targetLang
         const nextLang =
           currentActive === 'zh-CN' || currentActive.startsWith('zh') ? 'en' : 'zh-CN'
         setTargetLang(nextLang)
         if (runnerRef.current.snapshot.sourceText) {
-          // 无论当前是否在运行，直接打断并以 forceTargetLang 显式发起新目标语言翻译
           runnerRef.current.run(runnerRef.current.snapshot.sourceText, {
             targetLang: nextLang,
             forceTargetLang: true,
@@ -190,12 +185,8 @@ export default function FloatWindow() {
             onChange={(e) => {
               const newEng = e.target.value
               setEngine(newEng)
-              // 不再用 `!isTranslating` 拦截：翻译进行中用户改用其他引擎
-              // （例如等云端 LLM 太久想换 Google）正是最需要生效的时刻，
-              // 拦截会让切换静默失效、旧引擎结果照旧覆盖上来。
-              // runner.run 内部已递增代际并 cancelStreamTask，旧任务会被正确作废。
               if (runner.snapshot.sourceText) {
-                // 同步传入新引擎：setEngine 是异步的，此刻 runner 内部 ref 仍是旧值
+                // React state 更新异步，须同步传入新引擎
                 runner.run(runner.snapshot.sourceText, { engine: newEng })
               }
             }}
@@ -213,7 +204,6 @@ export default function FloatWindow() {
               const newLang = e.target.value
               setTargetLang(newLang)
               if (runner.snapshot.sourceText) {
-                // 用户在下拉框显式指定目标语言：传入 forceTargetLang 避免被离线语言检测覆盖
                 runner.run(runner.snapshot.sourceText, {
                   targetLang: newLang,
                   forceTargetLang: true,

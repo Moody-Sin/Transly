@@ -44,7 +44,6 @@ import {
   type ThemePreference,
 } from './utils/prefs'
 
-/** 引擎清单 */
 const ENGINE_OPTIONS = [
   { id: 'google', labelKey: 'engineGoogle' },
   { id: 'offline', labelKey: 'engineOffline' },
@@ -54,13 +53,11 @@ const ENGINE_OPTIONS = [
 ] as const satisfies ReadonlyArray<{ id: string; labelKey: keyof I18nSchema['translation'] }>
 
 export default function App() {
-  // localStorage 属不可信输入：历史遗留或被改写的值一律回退默认语言
   const [locale, setLocale] = useState<Locale>(() =>
     parseLocalePreference(localStorage.getItem(LOCALE_STORAGE_KEY)),
   )
   const t = getTranslation(locale)
 
-  // 持久化并广播语言偏好：悬浮窗是独立窗口，靠 storage 事件实现同步
   useEffect(() => {
     localStorage.setItem(LOCALE_STORAGE_KEY, locale)
   }, [locale])
@@ -87,7 +84,6 @@ export default function App() {
   const [tokenCopied, setTokenCopied] = useState(false)
   const [rotatingToken, setRotatingToken] = useState(false)
 
-  // 持久化主窗口引擎与目标语言偏好，并同步后端默认配置
   useEffect(() => {
     localStorage.setItem('transly_main_target_lang', targetLang)
     commands.savePreferredTargetLang(targetLang).catch(() => {})
@@ -97,7 +93,6 @@ export default function App() {
     localStorage.setItem('transly_main_engine', engine)
   }, [engine])
 
-  // 设置面板状态
   const [showSettings, setShowSettings] = useState(false)
   const [activeTab, setActiveTab] = useState<'translate' | 'history' | 'document'>('translate')
   const [deeplConfigured, setDeeplConfigured] = useState(false)
@@ -132,8 +127,6 @@ export default function App() {
   const saveStatusState = useTransientMessage<string | null>(null)
   const saveStatus = saveStatusState.value
   const saveStatusIsError = saveStatusState.error
-  // clearAfterMs 取代了此前 18 处裸 `setTimeout(() => setSaveStatus(null), N)`：
-  // 那些定时器从不清理，连续操作时前一次会抢先把后一次提示抹掉，卸载后还会再 setState。
   const setSaveStatus = (msg: string | null, isError = false, clearAfterMs?: number) => {
     saveStatusState.set(msg, { error: isError, clearAfterMs })
   }
@@ -144,8 +137,6 @@ export default function App() {
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null)
   const [offlineStatus, setOfflineStatus] = useState<OfflineEngineStatusDto | null>(null)
   const [customShortcut, setCustomShortcut] = useState('Alt+Shift+D')
-  // 快捷键注册失败原因（如被其他软件占用）。Alt+Shift+D/R 极易冲突，
-  // 静默失败会让用户看到「划词莫名其妙不工作」且毫无线索。独立维护两者的冲突提示。
   const [shortcutConflict, setShortcutConflict] = useState<string>('')
   const [customReplaceShortcut, setCustomReplaceShortcut] = useState('Alt+Shift+R')
   const [replaceShortcutConflict, setReplaceShortcutConflict] = useState<string>('')
@@ -160,7 +151,6 @@ export default function App() {
   const [proxyUrl, setProxyUrl] = useState('')
   const [proxySaving, setProxySaving] = useState(false)
 
-  // 瞬时错误提示：saveStatus 只在设置面板内渲染，主窗口的复制失败无处可显示
   const [toastError, setToastError] = useState<string | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const showToastError = (message: string) => {
@@ -174,7 +164,6 @@ export default function App() {
 
   const isMountedRef = useRef(true)
 
-  // 卸载时清理 Toast 定时器与停止可能正在进行的语音播放，避免组件销毁后仍触发 setState
   useEffect(
     () => () => {
       isMountedRef.current = false
@@ -184,7 +173,6 @@ export default function App() {
     [],
   )
 
-  // localStorage 属不可信输入：历史遗留或被改写的值会让主题/风格下拉与说明文案整块空白
   const [theme, setTheme] = useState<ThemePreference>(() =>
     parseThemePreference(localStorage.getItem('transly_theme')),
   )
@@ -192,7 +180,6 @@ export default function App() {
     parseLlmStylePreference(localStorage.getItem('transly_llm_style')),
   )
 
-  // 同步 theme 类名到 document.documentElement
   useEffect(() => {
     const applyTheme = () => {
       const isDark =
@@ -216,7 +203,6 @@ export default function App() {
     return () => mediaQuery.removeEventListener('change', handleChange)
   }, [theme])
 
-  // 浏览器扩展一键配对请求浮层（TTL 由后端权威下发）
   const [pairingRequest, setPairingRequest] = useState<PairingRequestState | null>(null)
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
@@ -226,18 +212,13 @@ export default function App() {
   const closePairing = useCallback(() => setPairingRequest(null), [])
   const closeOcrConfirm = useCallback(() => setOcrConfirmOpen(false), [])
 
-  // 四类入口（输入框 / 划词 / 剪贴板 / 浮窗）共用同一任务状态机
   const runner = useTaskRunner(engine, targetLang)
-  // runner 是每次渲染新建的对象字面量，不能进 effect 依赖：放进去会让事件订阅
-  // 随每个流式 chunk（每个 chunk 都 setSnapshot → 重渲染）反复 unlisten/re-listen。
-  // 用 ref 拿「最新的 run」，订阅本身只建立一次。
+  // runner 每次渲染新建，用 ref 避免流式分块重渲染时反复重建事件订阅
   const runnerRunRef = useRef(runner.run)
   runnerRunRef.current = runner.run
   const { state, text: translatedText, error, engine: usedEngine } = runner.snapshot
   const isTranslating = state === 'running'
 
-  // 默认 Google 引擎在部分网络（如中国大陆）不可达：
-  // 命中网络类错误时必须给出可执行的替代方案，而不是只报「检查网络」
   const showNetworkEngineHint =
     error?.kind === 'network' && (engine === 'google' || engine === 'google_web')
 
@@ -292,10 +273,8 @@ export default function App() {
   }
 
   useEffect(() => {
-    // 浮窗只渲染翻译卡片：下面约 12 次 IPC 拉回的状态它一个都不读，直接短路
     if (window.location.hash === '#float') return
 
-    // 获取本地服务器 Token 供插件端授权配对
     commands
       .getServerToken()
       .then((res) => {
@@ -383,11 +362,6 @@ export default function App() {
         console.warn('[Transly] 读取代理配置失败：', err)
       })
 
-    // 启动时也查一次快捷键注册结果。
-    //
-    // Alt+Shift+D / Alt+Shift+R 极易被其它软件占用，而注册发生在应用启动阶段。
-    // 若只在「保存快捷键」后查询，启动即失败的用户打开设置页看不到任何提示，
-    // 只会觉得「划词莫名其妙不工作」——那正是要修的问题本身。
     commands
       .getShortcutStatus()
       .then((status) => {
@@ -399,8 +373,6 @@ export default function App() {
         console.warn('[Transly] 读取快捷键注册状态失败：', err)
       })
 
-    // 探测截图能力：Wayland / 缺 tesseract 等环境下按钮应禁用并说明原因，
-    // 而不是让用户按了才发现不能用。
     commands
       .getScreenshotCapability()
       .then((cap) =>
@@ -423,7 +395,6 @@ export default function App() {
       .getLlmStyle()
       .then((res) => {
         if (res.status === 'ok') {
-          // 后端返回的是未校验的裸字符串：非法值会让风格说明整块空白
           const val = parseLlmStylePreference(res.data)
           setLlmStyle(val)
           localStorage.setItem('transly_llm_style', val)
@@ -437,7 +408,6 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    // 监听本地浏览器插件配对请求（仅主窗口响应并展示，浮窗静默忽略）
     commands
       .getPairingTtlSeconds()
       .then((ttl) => {
@@ -465,7 +435,7 @@ export default function App() {
           await win.show()
           await win.setFocus()
         } catch {
-          // 在无窗口或测试环境下静默回落
+          // 非 Tauri 窗口环境无法显示
         }
       },
     )
@@ -483,10 +453,6 @@ export default function App() {
     }
   }, [])
 
-  // 监听截图覆盖窗的「发送到主窗口」：把文本灌进输入框并立即翻译。
-  //
-  // 这是「OCR 结果可编辑」被砍掉后的替代路径——用户在覆盖窗里看到不满意的
-  // 识别/翻译结果时，送到主窗口精修再重译。
   useEffect(() => {
     let unlisten: (() => void) | undefined
     let disposed = false
@@ -509,7 +475,6 @@ export default function App() {
     }
   }, [])
 
-  // 监听划词原地替换失败事件并弹出 Toast 与桌面原生通知提醒（仅限主窗口处理，防止双窗口重复弹窗）
   useEffect(() => {
     let unlisten: (() => void) | undefined
     let disposed = false
@@ -527,7 +492,7 @@ export default function App() {
             body: `[${event.payload.engine}]: ${event.payload.message}`,
           })
         } catch {
-          // 降级使用内联 Toast 提示
+          // 系统通知不可用时仍保留内联 Toast
         }
       }
     })
@@ -545,7 +510,6 @@ export default function App() {
     }
   }, [t])
 
-  // 启动阶段按需预申请系统通知权限（仅限主窗口，供外部窗口原地替换失败时原生弹出通知）
   useEffect(() => {
     if (
       typeof window !== 'undefined' &&
@@ -556,8 +520,7 @@ export default function App() {
     }
   }, [])
 
-  // 依赖必须是稳定的 sessionId：依赖整个 pairingRequest 对象时，
-  // 倒计时每秒重建一次对象，也会把 setInterval 每秒 clear 一次再重建。
+  // 依赖必须是稳定的 sessionId，避免倒计时每秒重建 pairingRequest 导致频繁重置定时器
   const pairingSessionId = pairingRequest?.sessionId ?? null
   const pairingCountdownRef = useRef(0)
   const pairingInitialCountdownRef = useRef(0)
@@ -584,8 +547,6 @@ export default function App() {
     setPairingError(null)
     try {
       const res = await commands.approvePairing(sessionId)
-      // approve_pairing 失败返回 {status:'error'} 而不是抛错：
-      // 不判断就会在用户实际拒绝授权时照样弹窗消失，且零反馈。
       if (res.status === 'error') {
         setPairingError(res.error)
         return
@@ -618,12 +579,8 @@ export default function App() {
   }
 
   useEffect(() => {
-    // 浮窗不渲染服务状态，这段轮询对它纯属白跑
     if (window.location.hash === '#float') return
 
-    // 本地服务在后台异步启动，失败只进 stderr 时用户完全无感
-    // （扩展端会显示“桌面端未运行”，桌面端却毫无提示）。
-    // 启动需要时间，故轮询数次直到脱离 starting 态。
     let cancelled = false
     let attempts = 0
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -645,13 +602,11 @@ export default function App() {
     poll()
     return () => {
       cancelled = true
-      // 卸载时清掉待触发的下一次轮询，避免残留定时器持续发起 IPC
       if (timer) clearTimeout(timer)
     }
   }, [])
 
   useEffect(() => {
-    // 引擎能力与配置检查：展示批量上限与密钥配置状态
     let cancelled = false
     commands
       .getEngineCapabilities(engine)
@@ -676,7 +631,6 @@ export default function App() {
         setSaveStatus(res.error, true, 2500)
       }
     } catch (err) {
-      // typedError 遇到 Error 实例会直接 rethrow：缺 try/catch 时下面的回滚永不执行
       setCacheEnabled(!val)
       setSaveStatus(
         err instanceof Error && err.message ? err.message : t.settings.statusSaveFailed,
@@ -710,8 +664,7 @@ export default function App() {
       const res = await commands.setShortcut(customShortcut.trim())
       if (res.status === 'ok') {
         setSaveStatus(t.settings.statusShortcutSaved, false, 2000)
-        // 保存成功不等于注册成功：组合键可能被其它软件占用。
-        // 向后端确认真实注册结果，失败时把原因摆到界面上。
+        // 组合键保存成功不代表 OS 注册成功（可能被其他软件占用），需查询真实注册状态
         const status = await commands.getShortcutStatus()
         setShortcutConflict(status.translate_error || '')
       } else {
@@ -804,7 +757,6 @@ export default function App() {
   }
 
   const handleRotateToken = async () => {
-    // 无 in-flight 守卫时可连点：每次都真去动系统凭据库，后一次会把前一次的 Token 作废
     if (rotatingToken) return
     setRotatingToken(true)
     try {
@@ -816,7 +768,6 @@ export default function App() {
         setSaveStatus(res.error, true)
       }
     } catch (err) {
-      // 保留后端具体原因（如凭据管理器不可用），仅在其缺失时回落通用文案
       setSaveStatus(
         err instanceof Error && err.message ? err.message : t.settings.statusTokenRotateFailed,
         true,
@@ -835,7 +786,6 @@ export default function App() {
         setTimeout(() => setTokenCopied(false), 2000)
       })
       .catch((e: unknown) => {
-        // 写入失败时绝不显示「已复制」
         showToastError(e instanceof Error && e.message ? e.message : t.translation.copyFailed)
       })
   }
@@ -858,9 +808,6 @@ export default function App() {
         if (res.status === 'error') throw new Error(res.error)
         setOpenaiKey('')
       }
-      // 保存 LLM 自定义端点与模型名称。
-      // save_llm_config 失败返回 {status:'error'} 而不是抛错：
-      // 不逐个判断就会把失败静默吞掉，最后还谎报「密钥已保存」。
       const deepseekRes = await commands.saveLlmConfig(
         'deepseek',
         deepseekBaseUrl.trim() || null,
@@ -876,7 +823,6 @@ export default function App() {
       checkConfiguredKeys()
       setSaveStatus(t.settings.statusKeysSaved, false, 2500)
     } catch (err) {
-      // 透传后端校验原因（如「API 密钥长度超出限制」），避免退化为无法自查的通用文案
       setSaveStatus(
         err instanceof Error && err.message ? err.message : t.settings.statusSaveFailed,
         true,
@@ -898,8 +844,23 @@ export default function App() {
     }
   }
 
+  const cleanupTestHistory = async (engineId: string) => {
+    try {
+      const histRes = await commands.getTranslationHistory(5, 0)
+      if (histRes.status === 'ok') {
+        const testEntry = histRes.data.find(
+          (item) => item.source_text === 'Hello' && item.engine === engineId,
+        )
+        if (testEntry) {
+          await commands.deleteHistoryEntry(testEntry.cache_key)
+        }
+      }
+    } catch {
+      // 记录清理失败不影响翻译流程
+    }
+  }
+
   const handleTestEngine = async (engineId: string) => {
-    // 1. 若当前输入框中有未保存的输入，先同步持久化以测试最新配置
     try {
       if (engineId === 'deepl' && deeplKey.trim()) {
         const res = await commands.saveApiKey('deepl', deeplKey.trim())
@@ -951,20 +912,7 @@ export default function App() {
       const res = await commands.translate('Hello', 'en', 'zh-CN', engineId)
       const duration = Math.round(performance.now() - start)
 
-      // 2. 避免污染用户翻译历史：测试产生的 'Hello' 记录即测即清
-      try {
-        const histRes = await commands.getTranslationHistory(5, 0)
-        if (histRes.status === 'ok') {
-          const testEntry = histRes.data.find(
-            (item) => item.source_text === 'Hello' && item.engine === engineId,
-          )
-          if (testEntry) {
-            await commands.deleteHistoryEntry(testEntry.cache_key)
-          }
-        }
-      } catch {
-        // 清理失败忽略，不影响主测试结果
-      }
+      await cleanupTestHistory(engineId)
 
       if (!isMountedRef.current) return
       if (res.status === 'ok') {
@@ -1003,31 +951,17 @@ export default function App() {
       try {
         await handleSaveProxyConfig('manual', proxyUrl.trim())
       } catch {
-        // 忽略
+        // 配置保存失败不应阻断连通性测试
       }
     }
 
     setProxyTestStatus({ state: 'testing', message: t.settings.testingConnection })
     const start = performance.now()
     try {
-      // 通过 Google 引擎测试代理是否可用（Google 服务需要代理才能在国内访问）
       const res = await commands.translate('Hello', 'en', 'zh-CN', 'google')
       const duration = Math.round(performance.now() - start)
 
-      // 清除产生的测试记录
-      try {
-        const histRes = await commands.getTranslationHistory(5, 0)
-        if (histRes.status === 'ok') {
-          const testEntry = histRes.data.find(
-            (item) => item.source_text === 'Hello' && item.engine === 'google',
-          )
-          if (testEntry) {
-            await commands.deleteHistoryEntry(testEntry.cache_key)
-          }
-        }
-      } catch {
-        // 忽略
-      }
+      await cleanupTestHistory('google')
 
       if (!isMountedRef.current) return
       if (res.status === 'ok') {
@@ -1101,7 +1035,6 @@ export default function App() {
         setTimeout(() => setCopied(false), 2000)
       })
       .catch((e: unknown) => {
-        // 写入失败时绝不显示「已复制」
         showToastError(e instanceof Error && e.message ? e.message : t.translation.copyFailed)
       })
   }
@@ -1128,9 +1061,7 @@ export default function App() {
       if (res.status === 'ok') {
         const text = res.data.trim()
         setSourceText(text)
-        // OCR 文本来自剪贴板**图片**，并非剪贴板文本监听链路，
-        // source 必须是 input，否则两条链路在任务状态里被混为一谈。
-        // debounceMs: 0 立即投递统一任务状态机，秒级出译文
+        // 图片 OCR 结果走主输入框链路，source 须为 input 以区分文本剪贴板监听
         runner.run(text, { source: 'input', debounceMs: 0 })
       } else {
         const errMap = t.ocrError
@@ -1144,7 +1075,6 @@ export default function App() {
   }
 
   const handleOcrClipboard = () => {
-    // 已输入的文本没有撤销路径：写了半篇长文再误点一次就永久丢失，必须先确认
     if (sourceText.trim()) {
       setOcrConfirmOpen(true)
       return
@@ -1152,7 +1082,6 @@ export default function App() {
     void runOcrClipboard()
   }
 
-  /** 触发截图翻译（主窗口按钮入口）。失败时用 t.ocrError 映射文案，不透传硬编码中文。 */
   const handleScreenshot = async () => {
     setOcrError(null)
     try {
@@ -1166,7 +1095,6 @@ export default function App() {
     }
   }
 
-  /** 快捷对调源与目标语言并支持反向翻译 */
   const handleSwapLanguages = () => {
     const currentTarget = runner.snapshot.effectiveTargetLang || targetLang
     const currentDetected = runner.snapshot.detectedLang
@@ -1201,7 +1129,6 @@ export default function App() {
     }
   }
 
-  /** 在翻译工作区直接使用并激活历史记录条目 */
   const handleUseHistoryEntry = (entry: CacheEntry) => {
     setSourceText(entry.source_text)
     setTargetLang(entry.target_lang)
@@ -1215,7 +1142,6 @@ export default function App() {
 
   return (
     <div className="flex h-screen flex-col bg-slate-50 dark:bg-slate-950 font-sans text-slate-800 dark:text-slate-100">
-      {/* 顶部标题栏 */}
       <header className="flex h-12 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4">
         <div className="flex items-center gap-2">
           <Languages className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
@@ -1251,9 +1177,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* 翻译工作区 */}
       <main className="flex flex-1 flex-col p-4 gap-4">
-        {/* 顶层 Tab：翻译工作区 / 翻译历史 */}
         <div className="flex items-center gap-1">
           <button
             data-testid="tab-translate"
@@ -1314,10 +1238,8 @@ export default function App() {
                     onChange={(e) => {
                       const newLang = e.target.value
                       setTargetLang(newLang)
-                      // 已有文本时立即用新语言重跑：setState 是异步的，
-                      // 必须把新值随调用同步传入并锁死（forceTargetLang），
-                      // 否则会沿用旧语言，或让「中译中」润色被智能对转改写成英文。
                       if (sourceText.trim()) {
+                        // setState 异步且须锁死目标语言，避免「中译中」润色被智能对转改写为英文
                         runner.run(sourceText, {
                           source: 'input',
                           targetLang: newLang,
@@ -1355,7 +1277,6 @@ export default function App() {
                   onChange={(e) => {
                     const newEng = e.target.value
                     setEngine(newEng)
-                    // 已有文本时立即用新引擎重跑（setState 异步，须同步传入新值）
                     if (sourceText.trim()) {
                       runner.run(sourceText, {
                         source: 'input',
@@ -1391,7 +1312,6 @@ export default function App() {
                   onChange={(e) => {
                     const v = e.target.value
                     setSourceText(v)
-                    // 即输即译：500ms 防抖，新输入立即作废上一代在途结果
                     runner.run(v, { source: 'input', debounceMs: 500 })
                   }}
                   onKeyDown={(e) => {
@@ -1514,8 +1434,6 @@ export default function App() {
                       onClick={() =>
                         runner.run(sourceText, {
                           source: 'input',
-                          // 用户已在下拉框显式选定目标语言，必须锁死它：
-                          // 否则「中译中」润色场景会被智能对转逻辑改写成英文。
                           forceTargetLang: true,
                         })
                       }
@@ -1713,7 +1631,6 @@ export default function App() {
         }}
       />
 
-      {/* 瞬时错误提示（剪贴板写入失败等）：saveStatus 只在设置面板内可见 */}
       {toastError && (
         <div
           role="alert"

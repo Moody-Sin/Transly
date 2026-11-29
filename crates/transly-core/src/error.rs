@@ -3,10 +3,6 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 错误分类。
-///
-/// 分类集合与前端 `ErrorKind` 字面量联合一一对应（经 specta 导出）；
-/// 每个变体都必须有真实构造路径，否则应随构造方一并删除。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -24,6 +20,9 @@ pub enum Error {
 
     #[error("网络请求错误: {0}")]
     Network(#[from] reqwest::Error),
+
+    #[error("网络请求错误: {0}")]
+    NetworkMessage(String),
 
     #[error("缓存/数据库错误: {0}")]
     Database(#[from] rusqlite::Error),
@@ -51,17 +50,27 @@ impl Error {
             Error::Database(_) | Error::Serialization(_) | Error::Internal(_) => {
                 ErrorKind::Internal
             }
+            Error::NetworkMessage(_) => ErrorKind::Network,
+        }
+    }
+
+    pub fn clone_for_batch(&self) -> Self {
+        match self {
+            Error::Input(msg) => Error::Input(msg.clone()),
+            Error::MissingCredentials(msg) => Error::MissingCredentials(msg.clone()),
+            Error::Engine { engine, message } => Error::Engine {
+                engine: engine.clone(),
+                message: message.clone(),
+            },
+            Error::Network(err) => Error::NetworkMessage(err.to_string()),
+            Error::NetworkMessage(msg) => Error::NetworkMessage(msg.clone()),
+            Error::Database(err) => Error::Internal(err.to_string()),
+            Error::Serialization(err) => Error::Internal(err.to_string()),
+            Error::Internal(msg) => Error::Internal(msg.clone()),
         }
     }
 }
 
-/// 从引擎错误消息中提取 HTTP 状态码。
-///
-/// 兼容两种常见写法：
-/// - `HTTP 429`
-/// - `DeepL API 批量错误 (429)`
-///
-/// 供错误可重试判定与批量容错（是否逐项降级）共用，避免两处各写一份解析逻辑而漂移。
 pub fn extract_http_status(message: &str) -> Option<u16> {
     if let Some(pos) = message.find("HTTP ") {
         let digits: String = message[pos + 5..]

@@ -27,12 +27,6 @@ type GlossarySectionProps = {
   onMessage: (message: string, isError?: boolean) => void
 }
 
-/**
- * 设置中心的术语库区块：录入、检索、CSV 导入导出与列表渲染。
- *
- * 从 `App.tsx` 拆出只为控制入口文件体积；业务状态仍由 `App` 持有，
- * 这里只负责术语库自身的展示与 CSV 文件读写。
- */
 export function GlossarySection({
   t,
   glossaryList,
@@ -65,7 +59,6 @@ export function GlossarySection({
           <button
             onClick={() => {
               if (glossaryList.length === 0) return
-              // 与导入共用同一套 RFC 4180 转义 / 解析，含逗号的术语才不会被拆坏
               const csv = formatGlossaryCsv(
                 glossaryList.map((g) => ({
                   source: g.source,
@@ -195,7 +188,6 @@ export function GlossarySection({
         </button>
       </div>
 
-      {/* 已保存术语列表 */}
       {glossaryList.length > 0 && (
         <div className="mt-2 border-t border-slate-200 dark:border-slate-700 pt-2 flex flex-col gap-1.5">
           <input

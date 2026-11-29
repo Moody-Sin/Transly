@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   commands,
   type OcrBlockDto,
@@ -17,53 +17,29 @@ import {
 import {
   computeFloatingToolbarPosition,
   fitFontSize,
+  pct,
   toPercentStyle,
 } from './utils/screenshotLayout'
 
-/**
- * 轻点未拖拽的物理像素阈值，与 Rust 侧 `overlay::MIN_SELECTION_PX` 保持一致。
- * 低于此值的框选视为误触，既不提交也不取消，继续保持等待。
- */
 const MIN_SELECTION_PX = 8
-
-/** 归一化分量 → CSS 百分比。先取整到 4 位小数再转数字，避免 `0.1 * 100` 得到 `10.000000000000002`。 */
-const pct = (value: number) => `${Number((value * 100).toFixed(4))}%`
 
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value))
 
 type Point = { x: number; y: number }
 
-/**
- * 本地选区。字段用非空 `number`：`NormRect` 的 f32 分量经 specta 生成的是
- * `number | null`（f32 无法表达 NaN/Infinity），但本地计算出的选区永远有值。
- * 结构上可直接作为 `NormRect` 参数传给命令。
- */
+// tauri-specta 将 Rust f32 映射为 number | null，此处用非空 number 便于本地计算并兼容 NormRect
 type Selection = { x: number; y: number; w: number; h: number }
 
-/**
- * 截图翻译覆盖窗（`#shot`）。
- *
- * 独立窗口，故语言与主题必须自行读 `localStorage` 并监听 `storage` 事件
- * （与 `FloatWindow` 同理，次级窗口不得硬编码用户偏好）。
- *
- * 坐标契约是**归一化矩形** `[0,1]²`（原点左上）：截图的物理像素与窗口的 CSS
- * 逻辑像素在任何 DPI 下都不相等，归一化后前端只需 `left: x*100%`，全链路零缩放系数。
- */
 export default function ScreenshotOverlay() {
   const [locale, setLocale] = useState<Locale>(() =>
     parseLocalePreference(localStorage.getItem(LOCALE_STORAGE_KEY)),
   )
   const t = getTranslation(locale)
 
-  /**
-   * 错误文案在**渲染时**才按当前语言包取：`OcrErrorDto::message` 是硬编码中文，
-   * 直接透传会让英文界面弹中文错误（与 `App.tsx` 的 `t.ocrError[kind]` 约定一致）。
-   * 把映射放在渲染期而非 setError 处，还使错误文案能随用户切换语言即时更新。
-   */
+  // 后端 OcrErrorDto.message 为硬编码中文，渲染时须按 t.ocrError[kind] 重新映射
   const formatOcrError = (err: OcrErrorDto | string) =>
     typeof err === 'string' ? err : t.ocrError[err.kind] || err.message
 
-  /** 渲染期按来源选文案表（放在渲染期可随用户切语言即时更新）。 */
   const renderError = (err: OverlayError | string): string => {
     if (typeof err === 'string') return err
     if (err.source === 'ocr') return formatOcrError(err.dto)
@@ -71,8 +47,6 @@ export default function ScreenshotOverlay() {
   }
 
   const [session, setSession] = useState<ScreenshotSessionDto | null>(null)
-  // 两类错误来源：OCR（OcrErrorDto）与翻译（TranslateErrorDto），
-  // 它们的 `kind` 是不同枚举，故用联合类型 + 各自的文案表。
   type OverlayError = { source: 'ocr'; dto: OcrErrorDto } | { source: 'translate'; message: string }
   const [error, setError] = useState<OverlayError | string | null>(null)
   const [anchor, setAnchor] = useState<Point | null>(null)
@@ -83,7 +57,6 @@ export default function ScreenshotOverlay() {
   const [closed, setClosed] = useState(false)
   const dragging = useRef(false)
 
-  // 译文与引擎/语言状态
   const [targetLang, setTargetLang] = useState<string>(() =>
     parseTargetLanguagePreference(localStorage.getItem('transly_main_target_lang')),
   )
@@ -94,8 +67,6 @@ export default function ScreenshotOverlay() {
   const [translating, setTranslating] = useState(false)
   const [copyState, setCopyState] = useState<'idle' | 'ok' | 'fail'>('idle')
   const [copiedBlockIndex, setCopiedBlockIndex] = useState<number | null>(null)
-  // 翻译代际：与 Rust 侧的**会话** generation 是两回事。
-  // 会话代际防「陈旧窗口」，本代际防「旧译文覆盖新译文」（切语言/切引擎时）。
   const translateGen = useRef(0)
 
   const copyBlock = (content: string, index: number) => {
@@ -110,7 +81,6 @@ export default function ScreenshotOverlay() {
       .catch(() => {})
   }
 
-  // 跟随主窗口切换界面语言
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
       if (e.key !== LOCALE_STORAGE_KEY) return
@@ -120,7 +90,6 @@ export default function ScreenshotOverlay() {
     return () => window.removeEventListener('storage', onStorage)
   }, [])
 
-  // 同步暗黑模式主题类名
   useEffect(() => {
     const syncTheme = () => {
       const theme = parseThemePreference(localStorage.getItem('transly_theme'))
@@ -139,7 +108,7 @@ export default function ScreenshotOverlay() {
     }
   }, [])
 
-  // 拉取会话。后端是幂等读，`React.StrictMode` 的二次挂载是安全的。
+  // 后端 getScreenshotSession 为幂等读，可安全承受 React.StrictMode 双次挂载
   useEffect(() => {
     let alive = true
     commands
@@ -163,8 +132,6 @@ export default function ScreenshotOverlay() {
   }, [])
 
   const cancel = () => {
-    // 先卸载自身再通知后端：真实运行时后端会销毁窗口，但在无 Tauri 运行时的
-    // 前端 E2E 里只有本地状态能证明「覆盖层已消失」。
     setClosed(true)
     commands.cancelScreenshotTranslation().catch(() => {})
   }
@@ -184,7 +151,6 @@ export default function ScreenshotOverlay() {
         setClosed(true)
         commands.cancelScreenshotTranslation().catch(() => {})
       } else if (e.key === ' ' || e.code === 'Space') {
-        // 空格键极速切换原译文（对标有道翻译单手秒切对比）
         const tag = (e.target as HTMLElement | null)?.tagName
         if (tag !== 'SELECT' && tag !== 'INPUT' && blocks.length > 0) {
           e.preventDefault()
@@ -196,14 +162,12 @@ export default function ScreenshotOverlay() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [blocks.length])
 
-  /** 指针位置 → 归一化坐标。钳制在信任边界上做一次，Rust 侧还会再钳一次。 */
   const toNormalized = (e: React.PointerEvent): Point => ({
     x: clamp01(e.clientX / window.innerWidth),
     y: clamp01(e.clientY / window.innerHeight),
   })
 
   const onPointerDown = (e: React.PointerEvent) => {
-    // 鼠标右键一键快速取消退出截图覆盖窗（贴合主流截图工具桌面操作习惯）
     if (e.button === 2) {
       cancel()
       return
@@ -229,7 +193,6 @@ export default function ScreenshotOverlay() {
     const to = toNormalized(e)
     if (!from) return
 
-    // 取 min 以支持四向拖拽：先定左上角，再算宽高。
     const rect: Selection = {
       x: Math.min(from.x, to.x),
       y: Math.min(from.y, to.y),
@@ -238,7 +201,6 @@ export default function ScreenshotOverlay() {
     }
     setPointer(to)
 
-    // 轻点未拖拽不算错误：清掉选区，保持等待用户重新框选。
     const physicalWidth = rect.w * (session?.image_width ?? 0)
     const physicalHeight = rect.h * (session?.image_height ?? 0)
     if (physicalWidth < MIN_SELECTION_PX || physicalHeight < MIN_SELECTION_PX) {
@@ -264,7 +226,6 @@ export default function ScreenshotOverlay() {
       }
       setBlocks(res.data)
       if (res.data.length > 0) {
-        // 识别完成即自动翻译（用户不必再点一次）
         await translate(res.data, targetLang, engine)
       }
     } catch (e: unknown) {
@@ -274,11 +235,6 @@ export default function ScreenshotOverlay() {
     }
   }
 
-  /**
-   * 批量翻译给定块。
-   *
-   * 切语言/切引擎时**只重发翻译，不重跑 OCR**（块文本已在内存，OCR 又贵又不会变）。
-   */
   const translate = async (target: OcrBlockDto[], lang: string, eng: string, only?: number[]) => {
     if (!session || target.length === 0) return
     const mine = ++translateGen.current
@@ -292,16 +248,13 @@ export default function ScreenshotOverlay() {
         eng,
         session.generation,
       )
-      // 代际闸门：期间用户又切了语言/引擎或重新框选，则丢弃本次结果。
       if (mine !== translateGen.current) return
       if (res.status === 'error') {
-        // 翻译错误的 kind 是 ErrorKind（非 OcrErrorKind），用 t.error 表映射。
         const errMap = t.error as Record<string, string>
         setError({ source: 'translate', message: errMap[res.error.kind] || res.error.message })
         return
       }
-      // ⚠️ 按 index 回填，不能按数组顺序硬贴：本次只翻了 subset，
-      // 且失败项占位后顺序可能与块顺序不一致。
+      // 部分失败或重试占位会让下标与块顺序脱钩，须按 block.index 回填
       setResults((prev) => {
         const next = new Map(prev)
         subset.forEach((b, i) => {
@@ -319,7 +272,6 @@ export default function ScreenshotOverlay() {
     }
   }
 
-  /** 提取当前展示文本（支持还原原文状态下复制原文、译文模式下优先译文，失败或为空时回退原文）。 */
   const getSelectedText = () =>
     blocks
       .map((b) => {
@@ -356,11 +308,25 @@ export default function ScreenshotOverlay() {
         )
       : null
 
+  const blockFontSizes = useMemo(() => {
+    const map = new Map<number, number>()
+    for (const block of blocks) {
+      const r = results.get(block.index)
+      const text = r && !r.failed ? r.text : block.text
+      const boxPx = {
+        w: (block.w ?? 0) * window.innerWidth,
+        h: (block.h ?? 0) * window.innerHeight,
+      }
+      map.set(block.index, fitFontSize(text, boxPx, { maxPx: 22, minPx: 9 }) ?? 9)
+    }
+    return map
+  }, [blocks, results])
+
   if (closed) return null
 
   const physicalWidth = selection ? Math.round(selection.w * (session?.image_width ?? 0)) : 0
   const physicalHeight = selection ? Math.round(selection.h * (session?.image_height ?? 0)) : 0
-  // 从屏幕最顶端开始框选时，提示条不能挂到视口外——外层 `overflow-hidden` 会把它整条裁掉。
+  // 避免顶边选区的尺寸提示条被外层 overflow-hidden 裁出视口
   const sizeHintBelowTop = selection != null && selection.y * window.innerHeight < 32
 
   return (
@@ -401,7 +367,6 @@ export default function ScreenshotOverlay() {
             height: pct(selection.h),
           }}
         >
-          {/* 四角 6px 装饰方块：纯视觉，不做拖拽改尺寸（重选比拖手柄快） */}
           {[
             '-left-[3px] -top-[3px]',
             '-right-[3px] -top-[3px]',
@@ -418,14 +383,7 @@ export default function ScreenshotOverlay() {
           const r = results.get(block.index)
           const failed = r?.failed === true
           const text = r && !r.failed ? r.text : block.text
-          // 字号按「原文框在视口中的 CSS 逻辑像素」自适应，避免高分屏 (Retina / Windows 150%)
-          // 因混用物理像素导致字号严重虚大并被 overflow-hidden 裁切。
-          const boxPx = {
-            w: (block.w ?? 0) * window.innerWidth,
-            h: (block.h ?? 0) * window.innerHeight,
-          }
-          const fitted = fitFontSize(text, boxPx, { maxPx: 22, minPx: 9 })
-          const fontSize = fitted ?? 9
+          const fontSize = blockFontSizes.get(block.index) ?? 9
           return (
             <div
               key={block.index}
@@ -515,7 +473,6 @@ export default function ScreenshotOverlay() {
         </div>
       )}
 
-      {/* 初始待选提示栏：尚未框选时居中停靠顶部 */}
       {blocks.length === 0 && !busy && !translating && (
         <div
           data-testid="shot-initial-bar"
@@ -535,7 +492,6 @@ export default function ScreenshotOverlay() {
         </div>
       )}
 
-      {/* 选区智能跟随悬浮工具栏：对标有道翻译，紧贴框选区域右下/上方，消除高分大屏视线与光标长距离位移 */}
       {(blocks.length > 0 || busy || translating) && (
         <div
           data-testid="shot-toolbar"
@@ -565,7 +521,6 @@ export default function ScreenshotOverlay() {
                 onChange={(e) => {
                   const next = e.target.value
                   setEngine(next)
-                  // 只重发翻译：块文本已在内存，OCR 不必重跑。
                   void translate(blocks, targetLang, next)
                 }}
                 className="rounded border border-slate-200 bg-slate-50 px-1 py-0.5 text-[11px] text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"

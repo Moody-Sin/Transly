@@ -1,13 +1,6 @@
 import { applyStaticTranslations, t } from '../i18n'
 import { normalizeSiteRule, normalizeTranslationMode } from '../shared/siteRules'
 
-/**
- * 把后端返回的错误标识映射为本地化文案。
- *
- * 后端在桌面端未启动时会返回原始 fetch 错误串（`Failed to fetch`），
- * 直接显示会让中文界面弹出英文网络错误；因此这里对已知标识做映射，
- * 未知的一律回落到本地化的兜底文案，绝不透传原始英文。
- */
 function describeError(errType?: string): string {
   switch (errType) {
     case 'rejected':
@@ -41,10 +34,8 @@ const progressText = document.getElementById('progress-text') as HTMLElement
 const progressCount = document.getElementById('progress-count') as HTMLElement
 const progressBar = document.getElementById('progress-bar') as HTMLElement
 
-// 静态文案（按钮、占位符、状态位）统一由 _locales 注入，代码内不硬编码文案
 applyStaticTranslations()
 
-// 回显已保存的配置
 chrome.storage.local.get(
   ['transly_server_token', 'transly_engine', 'transly_target_lang', 'transly_mode'],
   (res) => {
@@ -119,8 +110,10 @@ function saveCurrentSiteRule() {
   })
 }
 
-// 回显站点自动翻译与定制规则
+let activeTabId: number | null = null
+
 chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
+  activeTabId = tab?.id ?? null
   if (tab?.url) {
     try {
       const url = new URL(tab.url)
@@ -148,8 +141,6 @@ chrome.tabs.query({ active: true, currentWindow: true }).then(([tab]) => {
   }
 })
 
-// 开启「为此站点记住自动翻译」需要该站点的可选宿主权限。
-// 必须在用户手势（change 事件）内申请，否则导航到该站点时无法自动注入脚本。
 if (checkSiteAuto)
   checkSiteAuto.addEventListener('change', () => {
     if (checkSiteAuto.checked && currentOriginPattern) {
@@ -185,7 +176,6 @@ if (selectLang) {
   })
 }
 
-// 保存 Token 并刷新连接
 btnSaveToken.addEventListener('click', () => {
   const token = inputToken.value.trim()
   chrome.storage.local.set({ transly_server_token: token }, () => {
@@ -234,8 +224,6 @@ if (btnAutoPair) {
           } else if (errType === 'timeout') {
             pairingMessage.textContent = t('pairingTimeout')
           } else {
-            // 后端可能返回原始 fetch 错误串（如 "Failed to fetch"），
-            // 直接显示会让中文界面弹出英文网络错误，且 _locales 里没有对应 key。
             pairingMessage.textContent = describeError(errType)
           }
         }
@@ -273,7 +261,6 @@ function checkConnection() {
   })
 }
 
-// 检查与桌面端 127.0.0.1 服务的连通性
 checkConnection()
 
 function renderProgressState(state: {
@@ -291,9 +278,6 @@ function renderProgressState(state: {
   btnCancel.style.display = state.status === 'translating' ? 'block' : 'none'
   btnRetry.style.display = failedCount > 0 && state.status !== 'translating' ? 'block' : 'none'
 
-  // 无节点可译时 content script 只广播终态、不发 STARTED（total=0）。
-  // 若按常规渲染，进度条会从点击时的 10% 回落为 0% 并显示“完成”，
-  // 用户观感是“点了没反应”；此处显式区分该终态。
   if (state.status === 'finished' && state.total === 0) {
     progressText.textContent = t('progressNothingToTranslate')
     progressCount.textContent = ''
@@ -322,9 +306,6 @@ function renderProgressState(state: {
 }
 
 async function restoreProgressState() {
-  // 进度快照按 tabId 索引，Popup 始终关心当前活动标签页。
-  // `tabs` 权限已在 manifest.json 申请（`chrome.tabs.onUpdated` 需读 tab.url 做站点规则匹配），
-  // 但本函数只需要 tabId，不读 url，因此不做 url 过滤，也不做全量标签页回退。
   const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true })
   const tabId = activeTab?.id
   if (!tabId) return
@@ -337,12 +318,6 @@ async function restoreProgressState() {
 }
 restoreProgressState()
 
-/**
- * 确保目标标签页已注入 content script。
- *
- * content script 不再常驻声明（避免 `<all_urls>` 全站注入），
- * 因此所有发给页面的消息都必须先经过这一步。
- */
 async function ensureInjected(tabId: number): Promise<boolean> {
   return new Promise((resolve) => {
     chrome.runtime.sendMessage({ type: 'ENSURE_CONTENT_SCRIPT', tabId }, (res) => {
@@ -367,8 +342,10 @@ btnRetry.addEventListener('click', () => {
   sendToActiveTab({ type: 'RETRY_FAILED_TRANSLATION' })
 })
 
-// 监听来自 content script 的翻译进度广播
-chrome.runtime.onMessage.addListener((message) => {
+chrome.runtime.onMessage.addListener((message, sender) => {
+  if (activeTabId !== null && sender.tab?.id !== activeTabId) {
+    return
+  }
   if (message.type === 'TRANSLATION_STARTED') {
     renderProgressState({
       status: 'translating',
@@ -424,7 +401,6 @@ chrome.runtime.onMessage.addListener((message) => {
   }
 })
 
-// 触发整页翻译
 btnTranslate.addEventListener('click', async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (!tab?.id) return
@@ -433,7 +409,6 @@ btnTranslate.addEventListener('click', async () => {
   progressText.textContent = t('progressAnalyzing')
   progressBar.style.width = '10%'
 
-  // 首次使用该页面时先注入 content script（主动注入，非常驻）
   if (!(await ensureInjected(tab.id))) {
     progressText.textContent = t('cannotAccessPage')
     return
@@ -451,11 +426,9 @@ btnTranslate.addEventListener('click', async () => {
   })
 })
 
-// 触发恢复原文
 btnRestore.addEventListener('click', async () => {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
   if (tab?.id) {
-    // 未注入过则无需恢复
     if (!(await ensureInjected(tab.id))) return
     chrome.tabs.sendMessage(tab.id, {
       type: 'RESTORE_PAGE_TRANSLATION',

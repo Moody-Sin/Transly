@@ -1,12 +1,7 @@
-//! Markdown (.md) 文档解析与重构
-
 use super::txt::parse_txt;
 use super::ParsedDocument;
 use crate::preserve::{restore_code_blocks, stash_code_blocks};
 
-/// 提取 YAML Frontmatter（若存在）。
-///
-/// Frontmatter 必须以文件首行的 `---` 开头，并以单独一行的 `---` 闭合。
 fn extract_frontmatter(content: &str) -> (&str, &str) {
     if !content.starts_with("---") {
         return ("", content);
@@ -17,33 +12,19 @@ fn extract_frontmatter(content: &str) -> (&str, &str) {
         return ("", content);
     }
 
-    // 寻找闭合 fence
-    // 匹配 \n---\n 或 \n---\r\n 或 \r\n---\r\n 或 \r\n---\n
-    let search_patterns = ["\n---\n", "\r\n---\r\n", "\n---\r\n", "\r\n---\n"];
-    let mut close_pos: Option<usize> = None;
-    for pat in search_patterns {
-        if let Some(pos) = rest.find(pat) {
-            let candidate = 3 + pos + pat.len();
-            close_pos = match close_pos {
-                Some(prev) => Some(prev.min(candidate)),
-                None => Some(candidate),
-            };
+    let mut offset = 0;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if offset > 0 && trimmed == "---" {
+            let end = 3 + offset + line.len();
+            return (&content[..end], &content[end..]);
         }
+        offset += line.len();
     }
 
-    match close_pos {
-        Some(pos) => (&content[..pos], &content[pos..]),
-        None => ("", content),
-    }
+    ("", content)
 }
 
-/// 解析 Markdown 文档，提取需翻译的段落块并返回重构闭包。
-///
-/// 算法原理：
-/// 1. 提取并保留 YAML Frontmatter（元数据原样不翻译）；
-/// 2. 使用 `stash_code_blocks` 提取并占位保护多行代码块、行内代码与 LaTeX 数学公式；
-/// 3. 段落级切分，提取可翻译文本；
-/// 4. 重构阶段：使用段落译文重组文本，调用 `restore_code_blocks` 还原代码与公式，重新拼装 Frontmatter。
 pub fn parse_md(content: &str) -> ParsedDocument {
     if content.is_empty() {
         return (Vec::new(), Box::new(|_| String::new()));
@@ -100,12 +81,20 @@ mod tests {
 
         let translated = vec![
             chunks[0].replace("Check this", "检查此项"),
-            chunks[1].clone(), // 代码块占位符原样保留
+            chunks[1].clone(),
             "最终段落。".to_string(),
         ];
         let out = recon(translated);
         assert!(out.contains("检查此项 `var name`"));
         assert!(out.contains("```rust\nfn main() {\n    println!(\"Hello\");\n}\n```"));
         assert!(out.contains("最终段落。"));
+    }
+
+    #[test]
+    fn test_parse_md_preserves_frontmatter_at_eof_without_trailing_newline() {
+        let content = "---\ntitle: Only Metadata\n---";
+        let (chunks, recon) = parse_md(content);
+        assert!(chunks.is_empty());
+        assert_eq!(recon(vec![]), content);
     }
 }

@@ -1,8 +1,3 @@
-//! 截图翻译的 IPC 命令薄封装。
-//!
-//! 业务逻辑全部在 `crate::overlay`（窗口生命周期）与 `transly-core`（纯逻辑、可单测）；
-//! 本模块只负责读取用户偏好、转发到 overlay、转换错误类型。
-
 use std::sync::Arc;
 
 use tauri::AppHandle;
@@ -10,28 +5,15 @@ use transly_core::{NormRect, OcrBlockDto, OcrErrorDto, ScreenshotSessionDto};
 
 use crate::commands::TranslationDependencies;
 
-/// 默认截图翻译快捷键。
-///
-/// 与另两个默认键（`Alt+Shift+D` 划词浮窗、`Alt+Shift+R` 原地替换）保持同一风格，
-/// 且 `S` = Screenshot。
 pub const DEFAULT_SCREENSHOT_SHORTCUT: &str = "Alt+Shift+S";
 
-/// 截图翻译的可用性探测结果。
-///
-/// 供 UI 在**真正尝试之前**就告知用户环境是否支持，避免用户按了快捷键
-/// 却只得到一个失败提示。探测只回答「理论上能不能」，**不真的去捕获屏幕**
-/// （那会闪一下且开销大，且权限类问题只能在捕获时才能确定）。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct ScreenshotCapabilityDto {
-    /// 当前环境是否支持框选截图
     pub supported: bool,
-    /// 不支持时的**可执行**原因（直接展示给用户，UI 不要自己再拼文案）
     pub reason: Option<String>,
-    /// OCR 后端是否可用（Linux 依赖外部 tesseract，Windows/macOS 为系统原生）
     pub ocr_available: bool,
 }
 
-/// 探测当前环境的截图翻译能力。
 #[tauri::command]
 #[specta::specta]
 pub async fn get_screenshot_capability() -> ScreenshotCapabilityDto {
@@ -44,9 +26,7 @@ pub async fn get_screenshot_capability() -> ScreenshotCapabilityDto {
         })
 }
 
-/// 同步探测实现（供命令与测试共用）。
 fn detect_capability() -> ScreenshotCapabilityDto {
-    // Wayland 判定是纯逻辑，已在 core 中实现并单测；这里只负责读取环境变量。
     let wayland = transly_core::detect_wayland_session(
         std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
         std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
@@ -57,7 +37,6 @@ fn detect_capability() -> ScreenshotCapabilityDto {
         let ocr_available = tesseract_available();
         let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
 
-        // 复用既有错误文案，不在 UI 侧另写一份（避免两处漂移）。
         if wayland {
             ScreenshotCapabilityDto {
                 supported: false,
@@ -89,8 +68,7 @@ fn detect_capability() -> ScreenshotCapabilityDto {
 
     #[cfg(not(target_os = "linux"))]
     {
-        // Windows/macOS：系统原生 OCR 恒可用；屏幕权限问题只能在捕获时确定，
-        // 不在此拦（否则未授权用户会看到按钮被禁用，而实际上点一下才会弹授权）。
+        // 屏幕录制权限只能在捕获时触发系统授权并确定结果，此处不预拦
         let _ = wayland;
         ScreenshotCapabilityDto {
             supported: true,
@@ -100,9 +78,7 @@ fn detect_capability() -> ScreenshotCapabilityDto {
     }
 }
 
-/// 探测 `tesseract` 是否可执行。
-///
-/// 用 `--version` 而非 `which`：不引入新依赖，且能同时发现「装了但不可执行」。
+/// 用 `--version` 而非 `which`，可同时检出已安装但不可执行的情况。
 #[cfg(target_os = "linux")]
 fn tesseract_available() -> bool {
     std::process::Command::new("tesseract")
@@ -114,7 +90,6 @@ fn tesseract_available() -> bool {
         .unwrap_or(false)
 }
 
-/// 读取截图翻译快捷键（优先 SQLite，旧版回退 Keyring）。
 pub async fn load_screenshot_shortcut(deps: &Arc<TranslationDependencies>) -> String {
     let cache = deps.cache.clone();
     tokio::task::spawn_blocking(move || {
@@ -130,13 +105,6 @@ pub async fn load_screenshot_shortcut(deps: &Arc<TranslationDependencies>) -> St
     .unwrap_or_else(|_| DEFAULT_SCREENSHOT_SHORTCUT.to_string())
 }
 
-/// 由快捷键 / 托盘菜单触发的截图入口。
-///
-/// 与 `start_screenshot_translation` 命令共用同一条实现路径（取偏好 → `overlay::start`），
-/// 不另写一份，避免两处偏好读取逻辑漂移。
-///
-/// 失败只能留痕：这两个入口没有 UI 承载错误（设置页的能力探测已提前告知
-/// 环境是否支持），静默失败至少比 panic 好，但要能在日志里查到原因。
 pub fn trigger_screenshot_translation(app: AppHandle, deps: Arc<TranslationDependencies>) {
     tauri::async_runtime::spawn(async move {
         let (target_lang, engine) = load_prefs(deps).await;
@@ -149,7 +117,6 @@ pub fn trigger_screenshot_translation(app: AppHandle, deps: Arc<TranslationDepen
     });
 }
 
-/// 读取截图会话的初始目标语言与引擎偏好。
 async fn load_prefs(deps: Arc<TranslationDependencies>) -> (String, String) {
     tokio::task::spawn_blocking(move || {
         let engine = deps
@@ -176,7 +143,6 @@ async fn load_prefs(deps: Arc<TranslationDependencies>) -> (String, String) {
     .unwrap_or_else(|_| ("zh-CN".to_string(), "google".to_string()))
 }
 
-/// 触发一次截图翻译：选光标所在显示器、捕获冻结帧并弹出覆盖窗。
 #[tauri::command]
 #[specta::specta]
 pub async fn start_screenshot_translation(
@@ -187,14 +153,13 @@ pub async fn start_screenshot_translation(
     crate::overlay::start(&app, target_lang, engine).await
 }
 
-/// 读取当前截图会话。幂等读，供覆盖窗挂载（含 StrictMode 二次执行）使用。
+/// 幂等读，兼容前端 React.StrictMode 挂载二次调用。
 #[tauri::command]
 #[specta::specta]
 pub async fn get_screenshot_session(app: AppHandle) -> Result<ScreenshotSessionDto, OcrErrorDto> {
     crate::overlay::read_session(&app)
 }
 
-/// 提交框选区域，返回归一化到整张冻结帧的 OCR 块。
 #[tauri::command]
 #[specta::specta]
 pub async fn recognize_screenshot_selection(
@@ -203,7 +168,6 @@ pub async fn recognize_screenshot_selection(
     generation: u32,
     target_lang: Option<String>,
 ) -> Result<Vec<OcrBlockDto>, OcrErrorDto> {
-    // OCR 是秒级阻塞操作（解码 PNG + 识别），必须派发到阻塞线程池。
     tauri::async_runtime::spawn_blocking(move || {
         crate::overlay::recognize(&app, rect, generation, target_lang)
     })
@@ -211,7 +175,6 @@ pub async fn recognize_screenshot_selection(
     .map_err(|e| OcrErrorDto::internal(format!("OCR 任务调度异常: {e}")))?
 }
 
-/// 读取截图翻译快捷键。
 #[tauri::command]
 #[specta::specta]
 pub async fn get_screenshot_shortcut(
@@ -220,11 +183,6 @@ pub async fn get_screenshot_shortcut(
     Ok(load_screenshot_shortcut(deps.inner()).await)
 }
 
-/// 设置截图翻译快捷键。
-///
-/// 与既有 `set_shortcut` / `set_replace_shortcut` 同构的四段式：
-/// 注销旧键 → 注册新键 → 失败则回滚重注旧键 → 持久化（持久化失败也回滚）。
-/// 注册失败必须原子回滚，否则快捷键状态会永久丢失（用户既用不了新键也丢了旧键）。
 #[tauri::command]
 #[specta::specta]
 pub async fn set_screenshot_shortcut(
@@ -233,75 +191,30 @@ pub async fn set_screenshot_shortcut(
     deps: tauri::State<'_, Arc<TranslationDependencies>>,
     shortcut_slot: tauri::State<'_, Arc<crate::commands::ShortcutStatusSlot>>,
 ) -> Result<(), String> {
-    use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
+    let app_h = app.clone();
+    let deps_h = deps.inner().clone();
+    let status = shortcut_slot.inner().clone();
 
-    let clean = shortcut.trim();
-    if clean.is_empty() {
-        return Err("快捷键不能为空".to_string());
-    }
-
-    let deps_arc = deps.inner().clone();
-    let old_shortcut = load_screenshot_shortcut(&deps_arc).await;
-
-    // ⚠️ 只注销**本功能自己上次注册的键**，绝不能注销 `clean`。
-    //
-    // `unregister(clean)` 看似能避开「未改动快捷键而重复保存」的 AlreadyRegistered，
-    // 但它会无条件注销该键——若这个键正被**别的功能**占用（例如用户把截图键设成
-    // 划词用的 `Alt+Shift+D`），注销后再注册会**静默成功**，于是划词的快捷键被
-    // 悄悄抢走，而 UI 因为 `translate_error` 仍为 null 而毫无告警。
-    // 真机实测确证过这个静默抢占。
-    //
-    // 正确行为：不改动别人的键，让 `on_shortcut` 返回 AlreadyRegistered，
-    // 把冲突如实报给用户（这正是设置卡片要展示的东西）。
-    let _ = app.global_shortcut().unregister(old_shortcut.as_str());
-
-    // 用闭包收敛「注册到 overlay::start」的重复代码（三处调用同一逻辑）。
-    let register = |accel: &str| {
-        let app_h = app.clone();
-        let deps_h = deps_arc.clone();
-        app.global_shortcut()
-            .on_shortcut(accel, move |_app, _shortcut, event| {
-                if event.state() == ShortcutState::Pressed {
-                    trigger_screenshot_translation(app_h.clone(), deps_h.clone());
-                }
-            })
-    };
-
-    if let Err(e) = register(clean) {
-        // 原子回滚：重新注册旧键
-        if old_shortcut != clean {
-            let _ = register(old_shortcut.as_str());
-        }
-        let err_msg = format!("快捷键注册失败，可能按键格式不合法或被系统占用: {e}");
-        shortcut_slot.set_screenshot_failed(err_msg.clone());
-        return Err(err_msg);
-    }
-
-    let to_save = clean.to_string();
-    let cache = deps_arc.cache.clone();
-    let persist = tokio::task::spawn_blocking(move || {
-        let _ = crate::secrets::delete_secret("custom_screenshot_shortcut");
-        cache.set_setting("custom_screenshot_shortcut", &to_save)
-    })
+    crate::commands::shortcuts::update_global_shortcut(
+        &app,
+        &deps.cache,
+        crate::commands::shortcuts::ShortcutSpec {
+            setting_key: "custom_screenshot_shortcut",
+            default_shortcut: DEFAULT_SCREENSHOT_SHORTCUT,
+            register_err_prefix: "快捷键注册失败，可能按键格式不合法或被系统占用",
+        },
+        &shortcut,
+        move || {
+            trigger_screenshot_translation(app_h.clone(), deps_h.clone());
+        },
+        move |res| match res {
+            Ok(()) => status.set_screenshot_ok(),
+            Err(e) => status.set_screenshot_failed(e),
+        },
+    )
     .await
-    .map_err(|e| format!("快捷键调度异常: {e}"))?;
-
-    if let Err(e) = persist {
-        // 持久化失败也要回滚，否则重启后新旧键都不生效。
-        let _ = app.global_shortcut().unregister(clean);
-        if old_shortcut != clean {
-            let _ = register(old_shortcut.as_str());
-        }
-        let err_msg = format!("保存快捷键失败（已回滚到原快捷键）: {e}");
-        shortcut_slot.set_screenshot_failed(err_msg.clone());
-        return Err(err_msg);
-    }
-
-    shortcut_slot.set_screenshot_ok();
-    Ok(())
 }
 
-/// 取消并关闭覆盖窗。
 #[tauri::command]
 #[specta::specta]
 pub async fn cancel_screenshot_translation(app: AppHandle) -> Result<(), String> {
@@ -309,35 +222,17 @@ pub async fn cancel_screenshot_translation(app: AppHandle) -> Result<(), String>
     Ok(())
 }
 
-/// 单个块的翻译结果。
-///
-/// 字段刻意扁平（specta 禁嵌套 `Option`、禁 `u64`/`i64`）：
-/// `failed` 与 `error_kind`/`error_message` 分开表达，前端无需解嵌套。
+/// 扁平结构：tauri-specta 禁用嵌套 Option 与 u64/i64。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct ScreenshotBlockResultDto {
-    /// 与请求下标一一对应，前端据此回填（**不能按数组顺序硬贴**）
     pub index: u32,
-    /// 成功时为译文；失败时为空串
     pub text: String,
     pub failed: bool,
-    /// 失败时的错误种类，供前端映射 i18n 文案
     pub error_kind: Option<transly_core::ErrorKind>,
     pub error_message: Option<String>,
-    /// 实际执行引擎（可能因降级与请求不同）
     pub engine: String,
 }
 
-/// 批量翻译截图块。
-///
-/// # 为什么走 `translate_batch_with_cache`
-///
-/// 「术语库源端 → 缓存 → 引擎 → 缓存 → 译文端」的顺序已在该模块单测覆盖；
-/// 此处若另写一份就是第四份复制，任何顺序修正都会漂移（见该模块文档）。
-///
-/// # 逐项容错
-///
-/// 返回**整批级** `Err` 仅用于「引擎不可用」这类全局失败；单个块翻译失败
-/// 走 `Vec` 里的 `failed: true`——用户需要能对失败块单独重试。
 #[tauri::command]
 #[specta::specta]
 pub async fn translate_screenshot_blocks(
@@ -350,7 +245,6 @@ pub async fn translate_screenshot_blocks(
 ) -> Result<Vec<ScreenshotBlockResultDto>, crate::commands::TranslateErrorDto> {
     use crate::commands::TranslateErrorDto;
 
-    // 代际闸门：陈旧窗口（用户已重新截图）的结果不得落到新会话。
     let session_gen = crate::overlay::current_generation(&app).ok_or_else(|| {
         TranslateErrorDto::from_error(&transly_core::Error::Input("截图会话已结束".into()))
     })?;
@@ -362,6 +256,38 @@ pub async fn translate_screenshot_blocks(
 
     if texts.is_empty() {
         return Ok(Vec::new());
+    }
+    transly_core::validate_language_pair("auto", &target_lang)
+        .map_err(|e| TranslateErrorDto::from_error(&e))?;
+    if texts.len() > transly_core::MAX_BATCH_ITEMS {
+        return Err(TranslateErrorDto::from_error(&transly_core::Error::Input(
+            format!(
+                "批量项数超过上限 ({} > {})",
+                texts.len(),
+                transly_core::MAX_BATCH_ITEMS
+            ),
+        )));
+    }
+    let mut total_chars = 0usize;
+    for item in &texts {
+        let char_len = item.chars().count();
+        if char_len > transly_core::MAX_ITEM_CHARS {
+            return Err(TranslateErrorDto::from_error(&transly_core::Error::Input(
+                format!(
+                    "单条文本长度超过上限 ({char_len} > {})",
+                    transly_core::MAX_ITEM_CHARS
+                ),
+            )));
+        }
+        total_chars = total_chars.saturating_add(char_len);
+    }
+    if total_chars > transly_core::MAX_BATCH_TOTAL_CHARS {
+        return Err(TranslateErrorDto::from_error(&transly_core::Error::Input(
+            format!(
+                "批量总字符数超过上限 ({total_chars} > {})",
+                transly_core::MAX_BATCH_TOTAL_CHARS
+            ),
+        )));
     }
     if let Some(ref eng) = engine {
         if !transly_core::validate_engine_id(eng) {
@@ -383,7 +309,6 @@ pub async fn translate_screenshot_blocks(
         .iter()
         .map(|t| transly_core::TranslationRequest {
             text: t.clone(),
-            // 截图内容语言未知，交给引擎/离线检测
             source_lang: "auto".to_string(),
             target_lang: target_lang.clone(),
         })
@@ -439,9 +364,6 @@ pub async fn translate_screenshot_blocks(
     Ok(results)
 }
 
-/// 把文本（通常是译文）送到主窗口编辑重译，并关闭覆盖窗。
-///
-/// 这是「OCR 结果可编辑」被砍掉后的替代路径（全局设计 §十二）。
 #[tauri::command]
 #[specta::specta]
 pub async fn push_screenshot_text_to_main(app: AppHandle, text: String) -> Result<(), String> {
@@ -487,17 +409,14 @@ mod tests {
             stream_registry: Arc::new(StreamTaskRegistry::default()),
         });
 
-        // 默认缺省值回退到 zh-CN, google
         let (lang, eng) = load_prefs(deps.clone()).await;
         assert_eq!(lang, "zh-CN");
         assert_eq!(eng, "google");
 
-        // 设置合法语言 ja
         cache.set_setting("preferred_target_lang", "ja").unwrap();
         let (lang, _) = load_prefs(deps.clone()).await;
         assert_eq!(lang, "ja");
 
-        // 设置非法 auto 必须安全回退 zh-CN
         cache.set_setting("preferred_target_lang", "auto").unwrap();
         let (lang, _) = load_prefs(deps.clone()).await;
         assert_eq!(lang, "zh-CN");

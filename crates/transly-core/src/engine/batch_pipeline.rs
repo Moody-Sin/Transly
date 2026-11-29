@@ -1,15 +1,3 @@
-//! 带缓存与术语库的批量翻译编排（纯逻辑，无平台依赖）。
-//!
-//! # 为什么要有这一层
-//!
-//! 在抽出本模块前，`commands::translate`、`commands::selection.rs`、
-//! `server/mod.rs` 各有一份「术语库源端替换 → 查缓存 → 引擎 → 写缓存 →
-//! 术语库译文端」的编排。截图翻译若再加一份就是**第四份复制**，
-//! 任何一处顺序修正（如 LESSONS 第 8 条的译文端反转）都必然漂移。
-//!
-//! 本模块是**单一实现**：可用假引擎 + 内存 SQLite 完整单测，
-//! 天然计入 `transly-core` 的 70% 覆盖率门禁。
-
 use crate::engine::{TranslateEngine, MAX_ITEM_CHARS};
 use crate::{Glossary, Result, TranslationCache, TranslationRequest, TranslationResponse};
 
@@ -17,40 +5,19 @@ pub type BatchCacheRows = Vec<(String, String, String, String, String)>;
 pub type BatchCacheWrite = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 pub type BatchCacheWriter<'a> = dyn Fn(BatchCacheRows) -> BatchCacheWrite + Send + Sync + 'a;
 
-/// 批量翻译流水线的依赖。
-///
-/// 生命周期刻意用引用：调用方持有 `Arc`，本结构只在一次调用内存活。
 pub struct BatchPipelineDeps<'a> {
     pub engine: &'a dyn TranslateEngine,
     pub cache: &'a TranslationCache,
     pub glossary: &'a Glossary,
-    /// 用户是否启用缓存。关闭时既不查也不写。
     pub cache_enabled: bool,
     pub cache_writer: Option<&'a BatchCacheWriter<'a>>,
 }
 
-/// 批量翻译结果（与请求等长）。
 pub struct BatchPipelineOutcome {
-    /// 与请求下标一一对应；`Ok` 为译文，`Err` 为该项的失败原因
     pub results: Vec<Result<TranslationResponse>>,
-    /// 命中缓存而不必请求引擎的项数（便于前端展示与测试断言）
     pub cache_hits: usize,
 }
 
-/// 执行一次「术语库 → 缓存 → 引擎 → 缓存 → 术语库」的完整批量翻译。
-///
-/// # 顺序（**不可调换**）
-///
-/// 1. **源端**术语库预替换（`Glossary::apply`）
-/// 2. 查缓存（键必须含引擎 id，绝不跨引擎命中）
-/// 3. 未命中的项送引擎（逐项容错，单项失败不影响其他项）
-/// 4. 写缓存
-/// 5. **译文端**术语库后替换（`apply_to_translation`，会跳过已是目标词的片段）
-///
-/// ⚠️ 第 5 步必须用 `apply_to_translation` 而非 `apply`：双向词条
-/// （`A→B` 且 `B→A`）下用 `apply` 会把正确译文反向改写（LESSONS 第 8 条）。
-/// 缓存写入的是**未经**译文端替换的文本——否则缓存里存的就是被改写的版本，
-/// 用户调整词库后旧缓存会持续输出错误结果。
 pub async fn translate_batch_with_cache(
     deps: BatchPipelineDeps<'_>,
     requests: &[TranslationRequest],
@@ -70,14 +37,12 @@ pub async fn translate_batch_with_cache(
         cache_writer,
     } = deps;
 
-    // ── 1. 源端术语库预替换 ────────────────────────────────────────────
     let effective: Vec<String> = if glossary.is_empty() {
         requests.iter().map(|r| r.text.clone()).collect()
     } else {
         requests.iter().map(|r| glossary.apply(&r.text)).collect()
     };
 
-    // 超长项直接失败：不送引擎，避免浪费配额（与 validate_translation_input 同源）
     let mut results: Vec<Option<Result<TranslationResponse>>> =
         (0..requests.len()).map(|_| None).collect();
     for (idx, text) in effective.iter().enumerate() {
@@ -89,7 +54,6 @@ pub async fn translate_batch_with_cache(
         }
     }
 
-    // ── 2. 查缓存 ──────────────────────────────────────────────────────
     let mut cache_hits = 0usize;
     if cache_enabled {
         let engine_id = engine.id();
@@ -101,8 +65,6 @@ pub async fn translate_batch_with_cache(
             })
             .collect();
 
-        // 缓存读失败不应静默当成 cache miss：记录告警以便定位 SQLite 锁/磁盘问题，
-        // 否则会表现为「缓存看似开启但不生效」，并重复消耗外部 API 配额。
         let hits = match cache.get_by_keys(&keys) {
             Ok(hits) => hits,
             Err(err) => {
@@ -114,7 +76,7 @@ pub async fn translate_batch_with_cache(
         };
         for (idx, key) in keys.iter().enumerate() {
             if results[idx].is_some() {
-                continue; // 已因超长失败
+                continue;
             }
             if let Some(cached) = hits.get(key) {
                 results[idx] = Some(Ok(TranslationResponse {
@@ -127,7 +89,6 @@ pub async fn translate_batch_with_cache(
         }
     }
 
-    // ── 3. 未命中的项送引擎（逐项容错） ─────────────────────────────────
     let pending: Vec<(usize, &TranslationRequest, &str)> = requests
         .iter()
         .zip(effective.iter())
@@ -147,12 +108,10 @@ pub async fn translate_batch_with_cache(
             .collect();
 
         let engine_results = engine.translate_batch_tolerant(&engine_reqs).await;
-        // translate_batch_tolerant 保证与输入等长
         let mut cache_entries = Vec::new();
         for ((idx, req, text), res) in pending.iter().zip(engine_results) {
             match res {
                 Ok(resp) => {
-                    // ── 4. 写缓存（仅成功项，且存的是未经译文端替换的文本）
                     if cache_enabled {
                         cache_entries.push((
                             (*text).to_owned(),
@@ -168,7 +127,6 @@ pub async fn translate_batch_with_cache(
             }
         }
 
-        // 单次原子事务批量写入缓存，消除循环频繁加锁与多次磁盘 fsync
         if cache_enabled && !cache_entries.is_empty() {
             if let Some(write) = cache_writer {
                 write(cache_entries).await;
@@ -190,7 +148,6 @@ pub async fn translate_batch_with_cache(
         }
     }
 
-    // ── 5. 译文端术语库后替换 ──────────────────────────────────────────
     let final_results = results
         .into_iter()
         .enumerate()
@@ -225,11 +182,9 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::{Arc, Mutex};
 
-    /// 假引擎：记录收到的请求，返回可预测的译文。
     struct FakeEngine {
         id: String,
         received: Arc<Mutex<Vec<String>>>,
-        /// 若设置，则所有请求返回该错误
         fail_with: Option<String>,
     }
 
@@ -255,7 +210,6 @@ mod tests {
                 engine: self.id.clone(),
             })
         }
-        /// 覆盖 batch 以模拟「整批失败后回退逐项」的容错路径
         async fn translate_batch(
             &self,
             reqs: &[TranslationRequest],
@@ -314,7 +268,6 @@ mod tests {
         assert_eq!(out.results[1].as_ref().unwrap().text, "[world]");
     }
 
-    /// 第二次调用应命中缓存，**不再**打扰引擎。
     #[tokio::test]
     async fn test_cache_hit_avoids_engine_call() {
         let cache = TranslationCache::in_memory().unwrap();
@@ -338,7 +291,6 @@ mod tests {
         assert_eq!(out.results[0].as_ref().unwrap().text, "[hello]");
     }
 
-    /// 关闭缓存时既不查也不写。
     #[tokio::test]
     async fn test_cache_disabled_bypasses_cache() {
         let cache = TranslationCache::in_memory().unwrap();
@@ -365,7 +317,6 @@ mod tests {
         );
     }
 
-    /// 关键回归：缓存**不跨引擎**命中。
     #[tokio::test]
     async fn test_cache_is_engine_scoped() {
         let cache = TranslationCache::in_memory().unwrap();
@@ -380,7 +331,6 @@ mod tests {
             translate_batch_with_cache(deps(&engine_a, &cache, &glossary, true), &[req("hello")])
                 .await;
 
-        // 换成另一个引擎，同样文本必须重新请求
         let engine_b = FakeEngine {
             id: "engine_b".into(),
             received: Arc::new(Mutex::new(Vec::new())),
@@ -393,13 +343,11 @@ mod tests {
         assert_eq!(out.results[0].as_ref().unwrap().engine, "engine_b");
     }
 
-    /// 关键回归：单项失败不中断整批。
     #[tokio::test]
     async fn test_partial_failure_does_not_abort_batch() {
         let cache = TranslationCache::in_memory().unwrap();
         let glossary = Glossary::default();
 
-        // 引擎对含 "boom" 的项失败
         struct PartialFail;
         #[async_trait]
         impl TranslateEngine for PartialFail {
@@ -437,11 +385,6 @@ mod tests {
         assert_eq!(out.results[2].as_ref().unwrap().text, "[good2]");
     }
 
-    /// 关键回归（LESSONS 第 8 条）：双向词条不得把正确译文反向改写。
-    ///
-    /// 词库含 `apple→苹果` 与 `苹果→Apple`：英译中时源端替换后引擎产出
-    /// 「我喜欢苹果」，译文端后替换必须**跳过**已是目标词的「苹果」，
-    /// 否则会得到「我喜欢Apple」。
     #[tokio::test]
     async fn test_glossary_reverse_entry_does_not_rewrite_translation() {
         let cache = TranslationCache::in_memory().unwrap();
@@ -458,7 +401,6 @@ mod tests {
             fn name(&self) -> &str {
                 "Echo"
             }
-            /// 模拟引擎的真实行为：把 apple 译成「苹果」
             async fn translate(&self, req: &TranslationRequest) -> Result<TranslationResponse> {
                 let out = if req.text.contains("apple") {
                     req.text.replace("apple", "苹果")
@@ -487,19 +429,11 @@ mod tests {
         assert!(text.contains("苹果"), "实际：{text:?}");
     }
 
-    /// 缓存里存的必须是**未经**译文端替换的文本，
-    /// 否则用户调整词库后旧缓存会持续输出错误结果。
-    ///
-    /// ⚠️ 构造要点：引擎的译文必须**能被译文端词条改写**，否则
-    /// 「存原文 / 存改写后」两种实现产出一致，测试会退化成摆设
-    /// （LESSONS 第 11 条）。故此处词条 `dog→狗` 会命中引擎输出的
-    /// `the dog`，使缺陷版（存改写后文本）可被实际观测到。
     #[tokio::test]
     async fn test_cached_text_is_pre_translation_glossary() {
         let cache = TranslationCache::in_memory().unwrap();
         let mut glossary = Glossary::default();
         glossary.insert("cat".to_string(), "猫".to_string());
-        // 该词条会命中引擎**译文**中的 "dog"
         glossary.insert("dog".to_string(), "狗".to_string());
 
         struct FixedEngine;
@@ -524,14 +458,12 @@ mod tests {
             translate_batch_with_cache(deps(&FixedEngine, &cache, &glossary, true), &[req("cat")])
                 .await;
 
-        // 先确认译文端替换确实生效了，否则本测试的前提不成立
         assert_eq!(
             out.results[0].as_ref().unwrap().text,
             "the 狗",
             "译文端替换未生效，本测试失去意义"
         );
 
-        // 直接读缓存，验证存的是引擎原文 "the dog" 而非改写后的 "the 狗"
         let key = TranslationCache::generate_key("猫", "auto", "zh-CN", "fixed");
         let stored = cache.get_by_keys(&[key]).unwrap();
         let stored = stored.values().next().expect("缓存未写入");
@@ -541,7 +473,6 @@ mod tests {
         );
     }
 
-    /// 超长文本直接失败，不浪费引擎配额。
     #[tokio::test]
     async fn test_oversized_item_fails_without_engine_call() {
         let cache = TranslationCache::in_memory().unwrap();
@@ -577,7 +508,6 @@ mod tests {
         assert_eq!(out.cache_hits, 0);
     }
 
-    /// 结果必须与请求**等长且同序**，否则前端按 index 回填会串行错乱。
     #[tokio::test]
     async fn test_results_preserve_order() {
         let cache = TranslationCache::in_memory().unwrap();

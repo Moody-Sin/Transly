@@ -3,27 +3,21 @@ use axum::body::Body;
 use http_body_util::BodyExt;
 use tower::util::ServiceExt;
 
-/// 构造携带合法回环 `Host` 头的请求构建器。
-///
-/// 真实浏览器发起的请求必然带 `Host` 头，而本地服务的 DNS Rebinding 防线正是
-/// 建立在这个头上。测试若省略它，等于把被测防线绕过去了。
+/// 真实请求必带 `Host` 头，用于覆盖 `host_guard` 防线。
 fn local_builder() -> axum::http::request::Builder {
     Request::builder().header(axum::http::header::HOST, "127.0.0.1:39281")
 }
 
 #[test]
 fn test_host_header_allowed() {
-    // 合法的回环 Host（带端口 / 不带端口 / IPv6 字面量）
     assert!(host_header_allowed("127.0.0.1:39281"));
     assert!(host_header_allowed("localhost:39281"));
     assert!(host_header_allowed("[::1]:39281"));
     assert!(host_header_allowed("127.0.0.1"));
     assert!(host_header_allowed("localhost"));
 
-    // DNS Rebinding 的核心：Host 指向攻击者域名，必须拒绝
     assert!(!host_header_allowed("evil.com"));
     assert!(!host_header_allowed("evil.com:39281"));
-    // 前缀/后缀伪装
     assert!(!host_header_allowed("127.0.0.1.evil.com"));
     assert!(!host_header_allowed("127.0.0.1.evil.com:39281"));
     assert!(!host_header_allowed("localhost.evil.com:39281"));
@@ -32,11 +26,9 @@ fn test_host_header_allowed() {
     assert!(!host_header_allowed("[::1].evil.com:39281"));
     assert!(!host_header_allowed("[::1]evil.com"));
     assert!(!host_header_allowed("[::1]:evil"));
-    // 畸形与空值
     assert!(!host_header_allowed(""));
     assert!(!host_header_allowed("   "));
     assert!(!host_header_allowed("[::1"));
-    // 端口位不是纯数字时整体视为主机名
     assert!(!host_header_allowed("127.0.0.1:evil"));
 }
 
@@ -51,8 +43,6 @@ async fn test_dns_rebinding_host_guard_rejects_foreign_host() {
     let token = Arc::new(RwLock::new("test-token".to_string()));
     let app = create_router(token, Arc::new(cache), pool, glossary, cache_controller);
 
-    // `/pair/request` 不带 Token 鉴权，是 rebinding 攻击链的关键一跳：
-    // 恶意的同源页面可以直接发起配对请求。Host 守卫必须在鉴权之前拦下它。
     for uri in ["/health", "/pair/request", "/pair/poll"] {
         let req = Request::builder()
             .method("POST")
@@ -70,7 +60,6 @@ async fn test_dns_rebinding_host_guard_rejects_foreign_host() {
         );
     }
 
-    // 缺少 Host 头同样拒绝
     let req = Request::builder()
         .method("POST")
         .uri("/health")
@@ -80,22 +69,15 @@ async fn test_dns_rebinding_host_guard_rejects_foreign_host() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
-/// 官方受信任扩展的 Chrome Origin，供各用例复用。
-///
-/// ID 由 `extension/manifest.json` 中固定 `"key"`（RSA-2048 SPKI 公钥 Base64）
-/// 确定性派生：SHA-256(DER) 前 16 字节，每字节高/低 4 位映射到 `a`~`p`。
 const OFFICIAL_CHROME_ORIGIN: &str = "chrome-extension://ngfadgochghcplecgmdcjfancoikiihm";
 
 #[test]
 fn test_is_allowed_origin() {
-    // 仅**白名单内**的官方扩展 Origin 被接受（身份校验，而非格式校验）
     assert!(is_allowed_origin(OFFICIAL_CHROME_ORIGIN));
     assert!(is_allowed_origin(
         "moz-extension://d4e73b40-7988-4e89-a2e6-81525a74e2d3"
     ));
 
-    // Codex Review 回归：任意满足 32 位 a-p 的第三方扩展 ID 必须被严格拒绝。
-    // 旧实现只做格式校验，任何恶意扩展都能跨域调用 /pair/request 弹窗诱导配对。
     assert!(
         !is_allowed_origin("chrome-extension://pppppppppppppppppppppppppppppppp"),
         "任意第三方 32 位 a-p 扩展 ID 必须被拒绝"
@@ -105,13 +87,11 @@ fn test_is_allowed_origin() {
         "格式合法但不在白名单内的扩展 ID 必须被拒绝"
     );
 
-    // 任意随机 UUID 的 Firefox 扩展同样必须被拒绝
     assert!(
         !is_allowed_origin("moz-extension://11111111-2222-3333-4444-555555555555"),
         "任意第三方 UUID 扩展必须被拒绝"
     );
 
-    // 校验 Firefox 构建脚本中声明的 gecko addon ID 必须与服务端 ALLOWED_FIREFOX_EXT_IDS 严格一致
     let firefox_build_script = include_str!("../../../extension/scripts/build-firefox.mjs");
     for allowed_ff_id in ALLOWED_FIREFOX_EXT_IDS {
         assert!(
@@ -120,7 +100,6 @@ fn test_is_allowed_origin() {
         );
     }
 
-    // 拒绝格式不正确的扩展 ID、伪装前缀与外部网页
     assert!(!is_allowed_origin("chrome-extension://abcdefg"));
     assert!(!is_allowed_origin(
         "chrome-extension://abcdefghijklmnopabcdefghijklmnox"
@@ -160,7 +139,6 @@ async fn test_cors_origin_policy() {
     let token = Arc::new(RwLock::new("test-token".to_string()));
     let app = create_router(token, Arc::new(cache), pool, glossary, cache_controller);
 
-    // 1. 允许官方受信任扩展
     let allowed_req = local_builder()
         .method("OPTIONS")
         .uri("/health")
@@ -177,7 +155,6 @@ async fn test_cors_origin_policy() {
         Some(OFFICIAL_CHROME_ORIGIN)
     );
 
-    // 2. 拒绝普通不受信外部网页
     let denied_req = local_builder()
         .method("OPTIONS")
         .uri("/health")
@@ -191,8 +168,6 @@ async fn test_cors_origin_policy() {
         .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         .is_none());
 
-    // 3. 回归：格式合法但不在白名单内的第三方扩展必须被拒绝。
-    //    旧实现只校验 32 位 a-p 字符格式，任意恶意扩展都能通过预检。
     let third_party_req = local_builder()
         .method("OPTIONS")
         .uri("/health")
@@ -237,7 +212,6 @@ async fn test_translate_unauthorized() {
 #[tokio::test]
 async fn test_translate_authorized() {
     let cache = Arc::new(TranslationCache::in_memory().unwrap());
-    // 预写入缓存避免测试发出真实网络请求
     cache
         .set("hello", "你好", "auto", "zh-CN", "google_web")
         .unwrap();
@@ -274,10 +248,8 @@ async fn test_translate_authorized() {
 
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let resp: TranslateBatchResponse = serde_json::from_slice(&body).unwrap();
-    // 验证经过了术语库替换 ("你好" -> "世界你好")
     assert_eq!(resp.translations, vec!["世界你好"]);
 
-    // 验证翻译结果已自动写入缓存（缓存存的是引擎原始译文）
     let cached = cache.get("hello", "auto", "zh-CN", "google_web").unwrap();
     assert!(cached.is_some());
 }
@@ -305,7 +277,6 @@ async fn test_translate_cache_disabled_path() {
         )
         .with_state(state);
 
-    // 预设即使缓存里已有旧词条
     cache
         .set("privacy_test", "旧译文", "auto", "zh-CN", "google_web")
         .unwrap();
@@ -320,7 +291,6 @@ async fn test_translate_cache_disabled_path() {
         ))
         .unwrap();
 
-    // 验证在关闭缓存时，不会写入新条目
     let _ = app.oneshot(req).await;
     let fresh_cached = cache
         .get("fresh_text", "auto", "zh-CN", "google_web")
@@ -350,7 +320,6 @@ async fn test_translate_language_and_length_validation() {
         )
         .with_state(state);
 
-    // 1. 测试非法语言参数拒绝 (target_lang 为 auto 或 包含非法字符)
     let invalid_lang_req = local_builder()
         .method("POST")
         .uri("/translate")
@@ -361,7 +330,6 @@ async fn test_translate_language_and_length_validation() {
     let res = app.clone().oneshot(invalid_lang_req).await.unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
 
-    // 2. 测试总字符数超限拒绝 (超过 50,000 字符)
     let huge_text = "a".repeat(50_001);
     let payload = serde_json::json!({
         "texts": [huge_text],
@@ -377,7 +345,6 @@ async fn test_translate_language_and_length_validation() {
     let res2 = app.clone().oneshot(huge_req).await.unwrap();
     assert_eq!(res2.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    // 3. 测试未知非法引擎参数拒绝，杜绝静默降级
     let invalid_engine_req = local_builder()
         .method("POST")
         .uri("/translate")
@@ -390,7 +357,6 @@ async fn test_translate_language_and_length_validation() {
     let res3 = app.clone().oneshot(invalid_engine_req).await.unwrap();
     assert_eq!(res3.status(), StatusCode::BAD_REQUEST);
 
-    // 3.5. 测试批量请求中包含重复 ID 时直接拒绝
     let duplicate_id_req = local_builder()
         .method("POST")
         .uri("/translate")
@@ -407,13 +373,11 @@ async fn test_translate_language_and_length_validation() {
         "重复 ID 必须被 400 拒绝"
     );
 
-    // 4. 测试 Token 轮换：旧 Token 立即返回 401，新 Token 正常访问
     {
         let mut w = token.write().await;
         *w = "rotated-token-123456".to_string();
     }
 
-    // 使用旧 Token 请求 -> 必须 401
     let old_token_req = local_builder()
         .method("POST")
         .uri("/translate")
@@ -428,7 +392,6 @@ async fn test_translate_language_and_length_validation() {
         "Token 轮换后旧 Token 必须被立即拒绝"
     );
 
-    // 使用新 Token 请求 -> 必须 200
     let new_token_req = local_builder()
         .method("POST")
         .uri("/translate")
@@ -449,16 +412,13 @@ async fn test_cache_disable_and_clear_synchronization_boundary() {
     let cache = Arc::new(TranslationCache::in_memory().unwrap());
     let controller = Arc::new(crate::cache_controller::CacheController::new(true));
 
-    // 1. 模拟请求 1 开始时获取快照
     let (enabled, start_gen) = controller.snapshot();
     assert!(enabled);
 
-    // 2. 模拟用户在请求 1 进行中关闭缓存并清空
     let clear_res = controller.disable_and_clear(cache.as_ref());
     assert!(clear_res.is_ok());
     assert!(!controller.is_enabled());
 
-    // 3. 模拟请求 1 试图写入缓存 -> 必须被安全阻断拒绝
     let write_result = controller.set_if_current(start_gen, || {
         cache.set("concurrent_text", "译文", "en", "zh-CN", "google_web")
     });
@@ -467,7 +427,6 @@ async fn test_cache_disable_and_clear_synchronization_boundary() {
         "请求跨越关闭清空边界时，set_if_current 必须返回 Ok(false) 拒绝写入"
     );
 
-    // 4. 强断言数据库依然保持完全为空
     let read_back = cache
         .get("concurrent_text", "en", "zh-CN", "google_web")
         .unwrap();
@@ -487,7 +446,6 @@ async fn test_translate_structured_batch_items() {
     let cache_controller = Arc::new(crate::cache_controller::CacheController::new(true));
     let token = Arc::new(RwLock::new("valid-token".to_string()));
 
-    // 预设缓存
     cache
         .set("item-cached", "已缓存译文", "auto", "zh-CN", "google_web")
         .unwrap();
@@ -601,7 +559,6 @@ async fn test_cache_hit_isolation_without_fallback() {
     let cache_controller = Arc::new(crate::cache_controller::CacheController::new(true));
     let token = Arc::new(RwLock::new("valid-token".to_string()));
 
-    // 写入 google_web 引擎缓存
     cache
         .set("cache-test", "谷歌独立译文", "auto", "zh-CN", "google_web")
         .unwrap();
@@ -618,7 +575,6 @@ async fn test_cache_hit_isolation_without_fallback() {
         )
         .with_state(state);
 
-    // 1. 使用 google_web 引擎请求，正常命中专属缓存并返回原生引擎标识
     let req = local_builder()
         .method("POST")
         .uri("/translate")
@@ -647,7 +603,6 @@ async fn test_cache_hit_isolation_without_fallback() {
     }
 }
 
-/// 构建一个仅挂载 `/translate` 的测试应用（含鉴权中间件）。
 fn translate_app(
     cache: Arc<TranslationCache>,
     pool: Arc<crate::engine_pool::EnginePool>,
@@ -682,8 +637,6 @@ fn post_translate(body: String) -> Request<Body> {
 
 #[tokio::test]
 async fn test_health_exposes_batch_limits_matching_core_constants() {
-    // 回归：扩展端按「项数」切批、服务端按「字符总量」拒绝，两者量纲不同。
-    // 客户端只有从 /health 拿到真实上限才能保证发出的每一批都被接受。
     let cache = Arc::new(TranslationCache::in_memory().unwrap());
     let pool = Arc::new(crate::engine_pool::EnginePool::with_default_engine(
         Arc::new(crate::engine_pool::testing::StubEngine),
@@ -704,10 +657,9 @@ async fn test_health_exposes_batch_limits_matching_core_constants() {
     assert_eq!(res.status(), StatusCode::OK);
 
     let body = res.into_body().collect().await.unwrap().to_bytes();
-    // 用 Value 而非 StatusResponse：后者含 `&'static str` 字段，无法从借用数据反序列化
+    // StatusResponse 含 &'static str 字段，无法从切片反序列化
     let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
 
-    // 必须是 core 常量的真实值，不得在服务端另写一份数字
     let max_items = status["max_batch_items"].as_u64().unwrap() as usize;
     let max_total = status["max_batch_total_chars"].as_u64().unwrap() as usize;
     let max_item = status["max_item_chars"].as_u64().unwrap() as usize;
@@ -719,15 +671,12 @@ async fn test_health_exposes_batch_limits_matching_core_constants() {
 
 #[tokio::test]
 async fn test_batch_over_char_total_is_rejected_while_under_item_limit() {
-    // 回归的核心用例：项数未超上限，但字符总量超限 → 必须 413。
-    // 这正是旧扩展端「30 项一批」被整批拒绝的形态。
     let cache = Arc::new(TranslationCache::in_memory().unwrap());
     let pool = Arc::new(crate::engine_pool::EnginePool::with_default_engine(
         Arc::new(crate::engine_pool::testing::StubEngine),
     ));
     let app = translate_app(cache, pool);
 
-    // 项数远低于 MAX_BATCH_ITEMS，但每项够长以致总量越过上限
     let per_item = (transly_core::MAX_BATCH_TOTAL_CHARS / 4) + 1;
     let items: Vec<_> = (0..4)
         .map(|i| serde_json::json!({ "id": format!("n{i}"), "text": "a".repeat(per_item) }))
@@ -749,7 +698,6 @@ async fn test_batch_over_char_total_is_rejected_while_under_item_limit() {
         "字符总量超限必须拒绝，否则引擎侧会生成超长请求"
     );
 
-    // 对照组：同样项数但总量在上限内 → 必须放行
     let small: Vec<_> = (0..4)
         .map(|i| serde_json::json!({ "id": format!("n{i}"), "text": "a".repeat(10) }))
         .collect();
@@ -792,17 +740,14 @@ async fn test_pairing_session_lifecycle() {
     };
     assert_eq!(expires_in, pairing::PAIRING_SESSION_TTL_SECS);
 
-    // 1. 未授权时轮询返回 pending
     let poll_res = pairing_mgr
         .poll_session(&session_id, "client-1", "real-token-123")
         .await;
     assert_eq!(poll_res, pairing::PairingPollResult::Pending);
 
-    // 2. 授权
     let approved = pairing_mgr.approve(&session_id).await;
     assert!(approved);
 
-    // 3. 首次轮询返回 approved 与 token
     let poll_res2 = pairing_mgr
         .poll_session(&session_id, "client-1", "real-token-123")
         .await;
@@ -813,7 +758,6 @@ async fn test_pairing_session_lifecycle() {
         }
     );
 
-    // 4. 一次性消费：二次轮询返回 expired
     let poll_res3 = pairing_mgr
         .poll_session(&session_id, "client-1", "real-token-123")
         .await;
@@ -831,13 +775,11 @@ async fn test_pairing_reject_and_client_mismatch() {
         other => panic!("配对必须成功创建会话，实际 {other:?}"),
     };
 
-    // 客户端 ID 不匹配返回 expired
     let poll_mismatch = pairing_mgr
         .poll_session(&session_id, "evil-client", "real-token")
         .await;
     assert_eq!(poll_mismatch, pairing::PairingPollResult::Expired);
 
-    // 重新创建并拒绝
     let session_id2 = match pairing_mgr
         .create_session("client-2".to_string(), None)
         .await
@@ -854,18 +796,13 @@ async fn test_pairing_reject_and_client_mismatch() {
     assert_eq!(poll_reject, pairing::PairingPollResult::Rejected);
 }
 
-/// 回归：会话表满时**拒绝**新请求，绝不淘汰他人仍在等待的有效会话。
-///
-/// 复现的缺陷：旧实现按 created_at 淘汰最早的会话。由于 `/pair/request` 位于
-/// 鉴权之外（配对本就发生在持有 Token 之前），本机任意进程只要连发
-/// MAX_PENDING_SESSIONS 个不同 client_id 的请求，就能把正常浏览器扩展正在等待的
-/// 配对会话挤掉 —— 扩展轮询立即收到 Expired，构成配对拒绝服务。
+/// 会话表满时必须拒绝新请求，绝不可淘汰他人仍在等待的有效会话：
+/// `/pair/request` 位于鉴权之外，任何本机进程都能泛洪，淘汰最早的会话即可对正常扩展构成配对拒绝服务。
 #[tokio::test]
 async fn test_pairing_manager_rejects_new_session_instead_of_evicting_existing() {
     let pairing_mgr = Arc::new(pairing::PairingManager::new());
     let mut created = Vec::new();
 
-    // 先让一个「正常扩展」建立会话
     let victim = match pairing_mgr
         .create_session("legit-extension".to_string(), None)
         .await
@@ -874,12 +811,7 @@ async fn test_pairing_manager_rejects_new_session_instead_of_evicting_existing()
         other => panic!("正常扩展必须能创建会话，实际 {other:?}"),
     };
 
-    // 恶意进程用不同 client_id 持续灌会话表。
-    // 全局限流按窗口突发放行，故此处按窗口节奏推进，模拟「有耐心的攻击者」，
-    // 以验证即便攻击者愿意等待，会话表也不会被突破，正常会话更不会被挤掉。
-    // 本用例只验证「容量上限不可被突破」，不验证限流节奏（后者由专门的
-    // 全局限流用例覆盖）。因此无需真实等待窗口，直接大批量尝试即可：
-    // 无论请求如何密集，接受的新会话数都必须被限流与容量双重约束住。
+    // 攻击者用不同 client_id 持续灌会话表，不等待限流窗口：容量的硬上界不依赖限流节奏。
     for i in 0..(pairing::MAX_PENDING_SESSIONS * 4) {
         if let pairing::CreateSessionOutcome::Created(sid, _) = pairing_mgr
             .create_session(format!("attacker-{i}"), None)
@@ -889,14 +821,12 @@ async fn test_pairing_manager_rejects_new_session_instead_of_evicting_existing()
         }
     }
 
-    // 核心保护：无论攻击者如何尝试，接受的新会话数都不得超过容量上限
     assert!(
         created.len() <= pairing::MAX_PENDING_SESSIONS,
         "接受的新会话数不得超过容量上限，实际 {}",
         created.len()
     );
 
-    // 核心断言：正常扩展的会话必须**仍然有效**
     let res = pairing_mgr
         .poll_session(&victim, "legit-extension", "token")
         .await;
@@ -907,17 +837,12 @@ async fn test_pairing_manager_rejects_new_session_instead_of_evicting_existing()
     );
 }
 
-/// 回归：攻击者用**随机 client_id** 也必须在全局层面被限流。
-///
-/// 复现的缺陷：仅有按 client_id 的节流可被「每次换一个新 ID」轻易绕过 ——
-/// 16 个并发请求即可占满会话表，使正常扩展在随后 60 秒 TTL 内全部被拒，
-/// 构成可反复触发的配对拒绝服务。现增加全局滑动窗口限流。
+/// 随机 client_id 也必须在全局层面被限流：仅按 client_id 节流可被“每次换新 ID”绕过，
+/// 少量并发请求即可占满会话表，让正常扩展在 TTL 内无法配对。
 #[tokio::test]
 async fn test_pairing_manager_global_throttle_blocks_random_client_id_flood() {
     let pairing_mgr = Arc::new(pairing::PairingManager::new());
 
-    // 窗口内密集请求（每次都换一个全新 client_id）：最多放行 BURST 个，
-    // 其余必须被全局限流拦下，而不是逐个放行直到占满会话表。
     let mut created = 0;
     for i in 0..pairing::MAX_PENDING_SESSIONS {
         if matches!(
@@ -938,19 +863,10 @@ async fn test_pairing_manager_global_throttle_blocks_random_client_id_flood() {
     );
 }
 
-/// 回归：全局限流的稳态容纳量必须**严格小于**会话表容量。
+/// 全局限流的长期稳态容纳量必须严格小于会话表容量。
 ///
-/// 复现的缺陷：限流只约束了瞬时突发，未约束「有耐心的攻击者」跨窗口的持续速率。
-/// 长期稳态下同时在世的会话数趋近于 `burst / window × TTL`（进入速率 × 存活时长）。
-/// 若该值 ≥ `MAX_PENDING_SESSIONS`，攻击者只需按窗口节奏稳定请求约 50 秒即可占满
-/// 全部槽位，此后正常浏览器扩展的每一次配对都会收到 429，而攻击者的会话在 TTL 内
-/// 持续在位——构成可反复触发的配对拒绝服务。
-///
-/// 历史参数 `window=10s, burst=3, TTL=60s` 下该值为 18 > 16，
-/// 故注释中「灌满 16 个会话至少需要约 50 秒，其间早先的会话已过期」的论断并不成立：
-/// 首个会话要到 60 秒才过期，而 50 秒时容量就已打满。
-///
-/// 本用例只做常量算术断言（不真实等待），因此是确定性的快速测试。
+/// 稳态下同时在世的会话数趋近于 `burst / window × TTL`。若该值 ≥ `MAX_PENDING_SESSIONS`，
+/// 攻击者按窗口节奏持续请求即可占满全部槽位，让正常扩展在 TTL 内始终收到 429。
 #[test]
 fn test_pairing_global_throttle_steady_state_below_capacity() {
     use pairing::{
@@ -958,7 +874,6 @@ fn test_pairing_global_throttle_steady_state_below_capacity() {
         PAIRING_SESSION_TTL_SECS,
     };
 
-    // 稳态上界：进入速率 (burst/window) × 存活时长 (TTL)
     let steady_state_upper_bound =
         PAIRING_GLOBAL_BURST as u64 * PAIRING_SESSION_TTL_SECS / PAIRING_GLOBAL_WINDOW_SECS;
 
@@ -976,7 +891,6 @@ fn test_pairing_global_throttle_steady_state_below_capacity() {
 async fn test_pairing_manager_throttles_repeated_requests_from_same_client() {
     let pairing_mgr = Arc::new(pairing::PairingManager::new());
 
-    // 首次请求成功
     assert!(matches!(
         pairing_mgr
             .create_session("flooder".to_string(), None)
@@ -984,7 +898,6 @@ async fn test_pairing_manager_throttles_repeated_requests_from_same_client() {
         pairing::CreateSessionOutcome::Created(_, _)
     ));
 
-    // 紧随其后的重复请求必须被节流
     assert_eq!(
         pairing_mgr
             .create_session("flooder".to_string(), None)
@@ -1007,7 +920,6 @@ async fn test_pairing_manager_reuses_existing_session_for_same_client() {
         other => panic!("首次创建应成功，实际 {other:?}"),
     };
 
-    // 越过节流窗口后再请求，应拿到同一个 session_id（复用而非新建）
     tokio::time::sleep(std::time::Duration::from_secs(
         pairing::PAIRING_MIN_REQUEST_INTERVAL_SECS + 1,
     ))
@@ -1054,7 +966,6 @@ async fn test_pair_request_rejects_oversized_browser_hint() {
 #[tokio::test]
 async fn test_pairing_throttle_table_has_hard_cap() {
     let mgr = pairing::PairingManager::new();
-    // 用大量一次性随机 client_id 灌入，节流表不得无界增长
     for i in 0..(pairing::MAX_CLIENT_THROTTLE_ENTRIES * 3) {
         let _ = mgr.create_session(format!("flood-client-{i}"), None).await;
     }
@@ -1086,7 +997,6 @@ async fn test_pairing_http_endpoints_roundtrip() {
         None,
     );
 
-    // 1. 发起配对申请
     let req_body = serde_json::json!({
         "client_id": "test-ext-1",
         "browser_hint": "Chrome"
@@ -1106,7 +1016,6 @@ async fn test_pairing_http_endpoints_roundtrip() {
     let session_id = data["session_id"].as_str().unwrap().to_string();
     assert!(!session_id.is_empty());
 
-    // 2. 轮询待确认状态
     let poll_body = serde_json::json!({
         "session_id": session_id,
         "client_id": "test-ext-1"
@@ -1124,10 +1033,8 @@ async fn test_pairing_http_endpoints_roundtrip() {
     let poll_data: serde_json::Value = serde_json::from_slice(&poll_bytes).unwrap();
     assert_eq!(poll_data["status"], "pending");
 
-    // 3. 桌面端批准
     assert!(pairing_manager.approve(&session_id).await);
 
-    // 4. 再次轮询成功获得 Token
     let poll_req2 = local_builder()
         .method("POST")
         .uri("/pair/poll")
@@ -1145,7 +1052,6 @@ async fn test_pairing_http_endpoints_roundtrip() {
 
 #[tokio::test]
 async fn test_e2e_extension_batch_translate_and_fallback_flow() {
-    // 搭建真实路由服务端拓扑
     let cache = Arc::new(TranslationCache::in_memory().unwrap());
     let pool = Arc::new(crate::engine_pool::EnginePool::with_default_engine(
         Arc::new(crate::engine_pool::testing::StubEngine),
@@ -1159,7 +1065,6 @@ async fn test_e2e_extension_batch_translate_and_fallback_flow() {
 
     let app = create_router(token, cache.clone(), pool, glossary, cache_controller);
 
-    // 1. 模拟 Chrome 浏览器插件发起一整批 DOM 文本节点的沉浸式翻译请求
     let batch_req_body = serde_json::json!({
         "items": [
             { "id": "node_1", "text": "Hello world with Agent" },
@@ -1186,16 +1091,14 @@ async fn test_e2e_extension_batch_translate_and_fallback_flow() {
     let resp: TranslateBatchResponse = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(resp.items.len(), 2);
 
-    // 验证翻译结果结构化返回，并经过了忽略大小写的全局术语库修正 ("Agent" -> "智能体")
     if let BatchItemResult::Success { ref text, .. } = resp.items[0] {
         assert!(text.contains("智能体"), "术语替换应生效: {text}");
     } else {
         panic!("第一项应为成功结果");
     }
 
-    // 2. 验证写入缓存使用的是批量事务 set_batch
     let cached_1 = cache
-        .get("Hello world with Agent", "auto", "zh-CN", "google_web")
+        .get("Hello world with 智能体", "auto", "zh-CN", "google_web")
         .unwrap();
     let cached_2 = cache
         .get(
@@ -1208,7 +1111,6 @@ async fn test_e2e_extension_batch_translate_and_fallback_flow() {
     assert!(cached_1.is_some(), "第一项应已被写入缓存");
     assert!(cached_2.is_some(), "第二项应已被写入缓存");
 
-    // 3. 再次发起相同批量请求：验证 100% 命中缓存且毫秒级响应
     let req2 = local_builder()
         .method("POST")
         .uri("/translate")
@@ -1223,7 +1125,6 @@ async fn test_e2e_extension_batch_translate_and_fallback_flow() {
     let bytes2 = res2.into_body().collect().await.unwrap().to_bytes();
     let resp2: TranslateBatchResponse = serde_json::from_slice(&bytes2).unwrap();
     assert_eq!(resp2.items.len(), 2);
-    // 4. 验证当用户新增源语言术语时，即使旧原文已在缓存中，新术语依然能穿透旧缓存立即生效
     {
         let mut g = glossary_for_test.write().await;
         g.insert_with_options("World", "宇宙", false);
@@ -1265,7 +1166,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
     let token = Arc::new(RwLock::new("real-tcp-secret-token".to_string()));
     let pairing_manager = Arc::new(pairing::PairingManager::new());
 
-    // 绑定真实的操作系统本地回环 TCP 端口（由操作系统动态分配可用端口）
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("绑定测试 TCP 回环端口失败");
@@ -1281,7 +1181,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
         None,
     );
 
-    // 在后台任务中启动真实 Axum HTTP 服务器
     let server_handle = tokio::spawn(async move {
         axum::serve(listener, app).await.unwrap();
     });
@@ -1309,7 +1208,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
         (status, resp_str)
     };
 
-    // 1. 真实 TCP 网络握手与 /health 探针
     let req_health =
         format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     let (status, body) = send_raw(req_health).await;
@@ -1320,7 +1218,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
         "必须公开批量上限供客户端切批"
     );
 
-    // 2. 真实 TCP 下防御 DNS Rebinding：恶意 Host 头必须在底层被强制阻断为 403
     let req_rebinding = format!(
         "GET /health HTTP/1.1\r\nHost: attacker-domain.com:{port}\r\nConnection: close\r\n\r\n"
     );
@@ -1330,7 +1227,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
         "非回环 Host 必须在真实 TCP 连接中被 403 拒绝"
     );
 
-    // 3. 真实配对握手全流程 (POST /pair/request -> 轮询 pending -> approve -> 轮询获取 token)
     let pair_body = r#"{"client_id":"playwright-ext","browser_hint":"Edge"}"#;
     let req_pair = format!(
         "POST /pair/request HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1346,7 +1242,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
     let session_id_end = pair_resp[session_id_start..].find('"').unwrap() + session_id_start;
     let session_id = &pair_resp[session_id_start..session_id_end];
 
-    // 轮询当前状态（未批准前为 pending）
     let poll_body = format!(r#"{{"session_id":"{session_id}","client_id":"playwright-ext"}}"#);
     let req_poll_pending = format!(
         "POST /pair/poll HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1357,11 +1252,9 @@ async fn test_real_tcp_server_e2e_lifecycle() {
     assert_eq!(poll_pending_status, 200);
     assert!(poll_pending_resp.contains(r#""status":"pending""#));
 
-    // 服务端批准该会话（模拟桌面端用户点击“允许配对”）
     let approve_ok = pairing_manager.approve(session_id).await;
     assert!(approve_ok, "服务端批准配对会话应成功");
 
-    // 再次轮询（已批准，必须签发正确的 Bearer Token）
     let req_poll_approved = format!(
         "POST /pair/poll HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         poll_body.len(),
@@ -1375,7 +1268,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
         "必须返回对应服务端 Token"
     );
 
-    // 4. 携带错误 Token 访问 /translate 必须返回 401
     let trans_body = r#"{"items":[{"id":"1","text":"Test Pipeline"}],"target_lang":"zh-CN"}"#;
     let req_unauth = format!(
         "POST /translate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer wrong-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1385,7 +1277,6 @@ async fn test_real_tcp_server_e2e_lifecycle() {
     let (unauth_status, _) = send_raw(req_unauth).await;
     assert_eq!(unauth_status, 401, "错误 Token 必须返回 401 Unauthorized");
 
-    // 5. 携带正确 Token 发送批量翻译，验证跨进程真实 TCP 往返、术语库干预与结构化响应
     let req_auth = format!(
         "POST /translate HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer real-tcp-secret-token\r\nOrigin: {OFFICIAL_CHROME_ORIGIN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         trans_body.len(),
@@ -1402,6 +1293,5 @@ async fn test_real_tcp_server_e2e_lifecycle() {
         "响应必须包含成功状态项"
     );
 
-    // 清理后台服务器
     server_handle.abort();
 }

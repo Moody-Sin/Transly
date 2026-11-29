@@ -1,15 +1,11 @@
-//! 翻译主链路命令：同步/流式翻译、流式取消与引擎能力探测相关 DTO。
-
 use super::*;
 
-/// 翻译成功结果：携带实际执行引擎，供 UI 展示与降级识别
 #[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct TranslateOutcomeDto {
     pub text: String,
     pub engine: String,
 }
 
-/// 结构化翻译错误：kind 供 UI 分类展示，retryable 供 UI 决定是否提供重试入口
 #[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct TranslateErrorDto {
     pub kind: ErrorKind,
@@ -38,14 +34,8 @@ struct PreparedTranslation {
     effective_source: String,
 }
 
-/// 在不破坏 Markdown 代码块与行内代码的前提下，对译文应用术语库后替换。
 fn apply_glossary_preserving_code(glossary: &Glossary, text: &str) -> String {
-    if glossary.is_empty() || text.is_empty() {
-        return text.to_string();
-    }
-    let preserved = transly_core::stash_code_blocks(text);
-    let applied = glossary.apply_to_translation(&preserved.text);
-    transly_core::restore_code_blocks(&applied, &preserved.stash)
+    glossary.apply_to_translation_preserving_code(text)
 }
 
 async fn prepare_translation_context(
@@ -59,8 +49,6 @@ async fn prepare_translation_context(
 ) -> Result<PreparedTranslation, TranslateErrorDto> {
     let sl = source_lang.unwrap_or_else(|| "auto".to_string());
 
-    // 统一输入参数防线校验：全部走同一个错误构造路径，
-    // 避免手工拼 DTO 与 classify_error 的重试语义漂移
     transly_core::validate_translation_input(text, &sl, target_lang)
         .map_err(|e| TranslateErrorDto::from_error(&e))?;
 
@@ -80,8 +68,6 @@ async fn prepare_translation_context(
 
     let (cache_enabled, start_gen) = cache_controller.snapshot();
 
-    // 先 stash 代码块，防止代码字面量被术语库误改；
-    // 再对非代码正文应用术语库，确保源术语在进入引擎和计算缓存 key 前已被替换。
     let preserved = transly_core::stash_code_blocks(text);
     let glossary_applied_source = {
         let g = glossary.read().await;
@@ -153,7 +139,6 @@ async fn finalize_translation_outcome(
     })
     .await;
 
-    // 先在未还原代码块占位符的译文上做术语库后替换，再还原代码块，避免误改代码内容
     let g = glossary.read().await;
     let applied_body = if g.is_empty() {
         res.text
@@ -216,7 +201,6 @@ pub async fn translate(
     }
 }
 
-/// 流式分块传输载荷（通过 Tauri Event 广播至指定窗口）
 #[derive(Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct StreamChunkPayload {
     pub task_id: u32,
@@ -257,8 +241,7 @@ pub async fn translate_stream(
     )
     .await?;
 
-    // 命中缓存时直接由 IPC 返回完整译文，不再重复发送 translate-stream-chunk 事件，
-    // 避免前端在异步事件与 IPC resolve 竞争时将完整译文拼接两次或产生状态闪烁。
+    // 命中缓存时直接由 IPC 返回，不发送流式事件，避免前端事件与 IPC resolve 竞态重复拼接
     if let Some(hit) = lookup_cached_outcome(&deps.cache, &deps.glossary, &prep, &target_lang).await
     {
         return Ok(hit);
@@ -281,30 +264,12 @@ pub async fn translate_stream(
         );
     });
 
-    // 注册任务取消信号。
-    //
-    // 键必须带上窗口标签：task_id 只是前端每窗口各自从 0 开始的局部计数
-    // （`useTaskRunner` 里是 `useRef(0)`），而主窗口与划词浮窗是两个独立窗口。
-    // 早期实现用全局 `HashMap<u32, _>`，浮窗发起取消时会直接杀掉主窗口
-    // 正在运行的同名任务，表现为毫无线索的「内部错误」。
+    // 键需包含窗口标签：task_id 为各前端窗口独立递增的局部计数
     let registry_key = ("translation", window.label().to_string(), task_id);
-
-    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    if let Ok(mut map) = deps.stream_registry.0.lock() {
-        map.insert(registry_key.clone(), cancel_tx);
-    }
+    let (cancel_rx, _guard) = deps.stream_registry.register(registry_key);
 
     let stream_fut = prep.active_engine.translate_stream(&req, on_chunk);
 
-    // 取消信号：只有「用户主动取消」（`Ok(())`）才算数。
-    //
-    // `cancel_rx` 返回 `Err(RecvError)` 的时机是「同键 sender 被覆盖/丢弃」，
-    // 那属于注册表内部事件，不是用户意图。旧实现在该分支直接 return 报错，
-    // 把一次本可正常完成的翻译变成「取消通道已失效」的伪错误，
-    // 与旁边注释声明的语义自相矛盾。
-    //
-    // 这里让该情形**永久挂起**：select 随之完全由引擎结果决定，
-    // 任务照常跑完并返回真实译文。
     let cancel_signal = async move {
         match cancel_rx.await {
             Ok(()) => {}
@@ -313,16 +278,8 @@ pub async fn translate_stream(
     };
 
     let res = tokio::select! {
-        outcome = stream_fut => {
-            if let Ok(mut map) = deps.stream_registry.0.lock() {
-                map.remove(&registry_key);
-            }
-            outcome
-        }
+        outcome = stream_fut => outcome,
         _ = cancel_signal => {
-            if let Ok(mut map) = deps.stream_registry.0.lock() {
-                map.remove(&registry_key);
-            }
             return Err(TranslateErrorDto::from_error(&Error::Internal(
                 "流式任务已被前端主动取消".into(),
             )));
@@ -343,19 +300,52 @@ pub async fn translate_stream(
     }
 }
 
-/// 流式任务的注册键：`(窗口标签, 窗口内序号)`。
 type StreamTaskKey = (&'static str, String, u32);
 type StreamTaskSender = tokio::sync::oneshot::Sender<()>;
 
-/// 全局并发流式翻译任务取消注册表。
-///
-/// 键为 `(任务类型, 窗口标签, task_id)`：前端每个窗口的 `task_id` 都是各自从 0 开始的
-/// 局部计数，不带窗口维度会让一个窗口的取消请求误杀另一个窗口的任务。
-/// `tauri::Window` 属注入参数，不会出现在 specta 生成的前端签名中。
 #[derive(Clone, Default)]
 pub struct StreamTaskRegistry(
     pub Arc<std::sync::Mutex<std::collections::HashMap<StreamTaskKey, StreamTaskSender>>>,
 );
+
+pub struct StreamTaskGuard {
+    registry: StreamTaskRegistry,
+    key: StreamTaskKey,
+}
+
+impl Drop for StreamTaskGuard {
+    fn drop(&mut self) {
+        let mut map = self.registry.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.key);
+    }
+}
+
+impl StreamTaskRegistry {
+    pub fn register(
+        &self,
+        key: StreamTaskKey,
+    ) -> (tokio::sync::oneshot::Receiver<()>, StreamTaskGuard) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(key.clone(), tx);
+        }
+        (
+            rx,
+            StreamTaskGuard {
+                registry: self.clone(),
+                key,
+            },
+        )
+    }
+
+    pub fn cancel(&self, key: &StreamTaskKey) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = map.remove(key) {
+            let _ = tx.send(());
+        }
+    }
+}
 
 #[tauri::command]
 #[specta::specta]
@@ -364,11 +354,7 @@ pub async fn cancel_stream_task(
     window: tauri::Window,
     registry: tauri::State<'_, Arc<StreamTaskRegistry>>,
 ) -> Result<(), String> {
-    if let Ok(mut map) = registry.0.lock() {
-        if let Some(tx) = map.remove(&("translation", window.label().to_string(), task_id)) {
-            let _ = tx.send(());
-        }
-    }
+    registry.cancel(&("translation", window.label().to_string(), task_id));
     Ok(())
 }
 

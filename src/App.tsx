@@ -11,7 +11,6 @@ import {
   Image as ImageIcon,
   Camera,
   Volume2,
-  Activity,
 } from 'lucide-react'
 import { commands } from './bindings'
 import type {
@@ -25,41 +24,26 @@ import { listen } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import { getTranslation, Locale } from './i18n'
 import type { I18nSchema } from './i18n'
-import { UpdateSection } from './UpdateSection'
-import { GlossarySection } from './GlossarySection'
-import { CredentialsSection } from './CredentialsSection'
 import { useTaskRunner } from './task/useTaskRunner'
 import { useTransientMessage } from './utils/useTransientMessage'
 import { canRetry } from './task/taskState'
 import HistoryPanel from './HistoryPanel'
 import DocumentPanel from './DocumentPanel'
-import ShortcutRecorder from './ShortcutRecorder'
+import { SettingsModal } from './SettingsModal'
+import { PairingDialog, type PairingRequestState } from './PairingDialog'
+import { OcrConfirmDialog } from './OcrConfirmDialog'
 import { speakText, stopSpeaking } from './utils/speech'
-import { useDialogFocus } from './utils/useDialogFocus'
 import {
   LOCALE_STORAGE_KEY,
+  parseEnginePreference,
+  parseTargetLanguagePreference,
   parseLlmStylePreference,
   parseLocalePreference,
   parseThemePreference,
-  THEME_VALUES,
   type LlmStylePreference,
   type ThemePreference,
 } from './utils/prefs'
 
-/**
- * 配对会话有效期（秒）。
- * 权威值在后端 `server::pairing::PAIRING_SESSION_TTL_SECS`；当前 specta 绑定没有暴露
- * 「查询配对 TTL」命令，前端拿不到运行时的权威值，只能在这里同步维护一份。
- * 后端调整该常量时必须同步修改本值，否则倒计时会与服务端实际失效时间脱节。
- */
-const PAIRING_TTL_SECONDS = 60
-
-const SETTINGS_DIALOG_TITLE_ID = 'transly-settings-dialog-title'
-const PAIRING_DIALOG_TITLE_ID = 'transly-pairing-dialog-title'
-const OCR_DIALOG_TITLE_ID = 'transly-ocr-dialog-title'
-const OCR_DIALOG_DESC_ID = 'transly-ocr-dialog-desc'
-
-/** 引擎清单 */
 const ENGINE_OPTIONS = [
   { id: 'google', labelKey: 'engineGoogle' },
   { id: 'offline', labelKey: 'engineOffline' },
@@ -69,13 +53,11 @@ const ENGINE_OPTIONS = [
 ] as const satisfies ReadonlyArray<{ id: string; labelKey: keyof I18nSchema['translation'] }>
 
 export default function App() {
-  // localStorage 属不可信输入：历史遗留或被改写的值一律回退默认语言
   const [locale, setLocale] = useState<Locale>(() =>
     parseLocalePreference(localStorage.getItem(LOCALE_STORAGE_KEY)),
   )
   const t = getTranslation(locale)
 
-  // 持久化并广播语言偏好：悬浮窗是独立窗口，靠 storage 事件实现同步
   useEffect(() => {
     localStorage.setItem(LOCALE_STORAGE_KEY, locale)
   }, [locale])
@@ -90,11 +72,11 @@ export default function App() {
   }, [])
 
   const [sourceText, setSourceText] = useState('')
-  const [targetLang, setTargetLang] = useState(
-    () => localStorage.getItem('transly_main_target_lang') || 'zh-CN',
+  const [targetLang, setTargetLang] = useState<string>(() =>
+    parseTargetLanguagePreference(localStorage.getItem('transly_main_target_lang')),
   )
-  const [engine, setEngine] = useState(
-    () => localStorage.getItem('transly_main_engine') || 'google',
+  const [engine, setEngine] = useState<string>(() =>
+    parseEnginePreference(localStorage.getItem('transly_main_engine')),
   )
   const [copied, setCopied] = useState(false)
   const [isSpeaking, setIsSpeaking] = useState(false)
@@ -102,7 +84,6 @@ export default function App() {
   const [tokenCopied, setTokenCopied] = useState(false)
   const [rotatingToken, setRotatingToken] = useState(false)
 
-  // 持久化主窗口引擎与目标语言偏好，并同步后端默认配置
   useEffect(() => {
     localStorage.setItem('transly_main_target_lang', targetLang)
     commands.savePreferredTargetLang(targetLang).catch(() => {})
@@ -112,7 +93,6 @@ export default function App() {
     localStorage.setItem('transly_main_engine', engine)
   }, [engine])
 
-  // 设置面板状态
   const [showSettings, setShowSettings] = useState(false)
   const [activeTab, setActiveTab] = useState<'translate' | 'history' | 'document'>('translate')
   const [deeplConfigured, setDeeplConfigured] = useState(false)
@@ -147,8 +127,6 @@ export default function App() {
   const saveStatusState = useTransientMessage<string | null>(null)
   const saveStatus = saveStatusState.value
   const saveStatusIsError = saveStatusState.error
-  // clearAfterMs 取代了此前 18 处裸 `setTimeout(() => setSaveStatus(null), N)`：
-  // 那些定时器从不清理，连续操作时前一次会抢先把后一次提示抹掉，卸载后还会再 setState。
   const setSaveStatus = (msg: string | null, isError = false, clearAfterMs?: number) => {
     saveStatusState.set(msg, { error: isError, clearAfterMs })
   }
@@ -159,8 +137,6 @@ export default function App() {
   const [serverStatus, setServerStatus] = useState<ServerStatus | null>(null)
   const [offlineStatus, setOfflineStatus] = useState<OfflineEngineStatusDto | null>(null)
   const [customShortcut, setCustomShortcut] = useState('Alt+Shift+D')
-  // 快捷键注册失败原因（如被其他软件占用）。Alt+Shift+D/R 极易冲突，
-  // 静默失败会让用户看到「划词莫名其妙不工作」且毫无线索。独立维护两者的冲突提示。
   const [shortcutConflict, setShortcutConflict] = useState<string>('')
   const [customReplaceShortcut, setCustomReplaceShortcut] = useState('Alt+Shift+R')
   const [replaceShortcutConflict, setReplaceShortcutConflict] = useState<string>('')
@@ -175,7 +151,6 @@ export default function App() {
   const [proxyUrl, setProxyUrl] = useState('')
   const [proxySaving, setProxySaving] = useState(false)
 
-  // 瞬时错误提示：saveStatus 只在设置面板内渲染，主窗口的复制失败无处可显示
   const [toastError, setToastError] = useState<string | null>(null)
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const showToastError = (message: string) => {
@@ -189,7 +164,6 @@ export default function App() {
 
   const isMountedRef = useRef(true)
 
-  // 卸载时清理 Toast 定时器与停止可能正在进行的语音播放，避免组件销毁后仍触发 setState
   useEffect(
     () => () => {
       isMountedRef.current = false
@@ -199,7 +173,6 @@ export default function App() {
     [],
   )
 
-  // localStorage 属不可信输入：历史遗留或被改写的值会让主题/风格下拉与说明文案整块空白
   const [theme, setTheme] = useState<ThemePreference>(() =>
     parseThemePreference(localStorage.getItem('transly_theme')),
   )
@@ -207,7 +180,6 @@ export default function App() {
     parseLlmStylePreference(localStorage.getItem('transly_llm_style')),
   )
 
-  // 同步 theme 类名到 document.documentElement
   useEffect(() => {
     const applyTheme = () => {
       const isDark =
@@ -231,35 +203,22 @@ export default function App() {
     return () => mediaQuery.removeEventListener('change', handleChange)
   }, [theme])
 
-  // 浏览器扩展一键配对请求浮层
-  const [pairingRequest, setPairingRequest] = useState<{
-    sessionId: string
-    browserHint?: string
-    countdown: number
-  } | null>(null)
+  const [pairingRequest, setPairingRequest] = useState<PairingRequestState | null>(null)
   const [pairingError, setPairingError] = useState<string | null>(null)
   const [pairingBusy, setPairingBusy] = useState(false)
+  const pairingTtlRef = useRef<number>(0)
 
-  // 模态语义与焦点管理：打开聚焦容器、Tab 循环、Escape 关闭、关闭后焦点归位
   const closeSettings = useCallback(() => setShowSettings(false), [])
   const closePairing = useCallback(() => setPairingRequest(null), [])
   const closeOcrConfirm = useCallback(() => setOcrConfirmOpen(false), [])
-  const settingsDialogRef = useDialogFocus(showSettings, closeSettings)
-  const pairingDialogRef = useDialogFocus(pairingRequest !== null, closePairing)
-  const ocrDialogRef = useDialogFocus(ocrConfirmOpen, closeOcrConfirm)
 
-  // 四类入口（输入框 / 划词 / 剪贴板 / 浮窗）共用同一任务状态机
   const runner = useTaskRunner(engine, targetLang)
-  // runner 是每次渲染新建的对象字面量，不能进 effect 依赖：放进去会让事件订阅
-  // 随每个流式 chunk（每个 chunk 都 setSnapshot → 重渲染）反复 unlisten/re-listen。
-  // 用 ref 拿「最新的 run」，订阅本身只建立一次。
+  // runner 每次渲染新建，用 ref 避免流式分块重渲染时反复重建事件订阅
   const runnerRunRef = useRef(runner.run)
   runnerRunRef.current = runner.run
   const { state, text: translatedText, error, engine: usedEngine } = runner.snapshot
   const isTranslating = state === 'running'
 
-  // 默认 Google 引擎在部分网络（如中国大陆）不可达：
-  // 命中网络类错误时必须给出可执行的替代方案，而不是只报「检查网络」
   const showNetworkEngineHint =
     error?.kind === 'network' && (engine === 'google' || engine === 'google_web')
 
@@ -314,10 +273,8 @@ export default function App() {
   }
 
   useEffect(() => {
-    // 浮窗只渲染翻译卡片：下面约 12 次 IPC 拉回的状态它一个都不读，直接短路
     if (window.location.hash === '#float') return
 
-    // 获取本地服务器 Token 供插件端授权配对
     commands
       .getServerToken()
       .then((res) => {
@@ -405,11 +362,6 @@ export default function App() {
         console.warn('[Transly] 读取代理配置失败：', err)
       })
 
-    // 启动时也查一次快捷键注册结果。
-    //
-    // Alt+Shift+D / Alt+Shift+R 极易被其它软件占用，而注册发生在应用启动阶段。
-    // 若只在「保存快捷键」后查询，启动即失败的用户打开设置页看不到任何提示，
-    // 只会觉得「划词莫名其妙不工作」——那正是要修的问题本身。
     commands
       .getShortcutStatus()
       .then((status) => {
@@ -421,8 +373,6 @@ export default function App() {
         console.warn('[Transly] 读取快捷键注册状态失败：', err)
       })
 
-    // 探测截图能力：Wayland / 缺 tesseract 等环境下按钮应禁用并说明原因，
-    // 而不是让用户按了才发现不能用。
     commands
       .getScreenshotCapability()
       .then((cap) =>
@@ -445,7 +395,6 @@ export default function App() {
       .getLlmStyle()
       .then((res) => {
         if (res.status === 'ok') {
-          // 后端返回的是未校验的裸字符串：非法值会让风格说明整块空白
           const val = parseLlmStylePreference(res.data)
           setLlmStyle(val)
           localStorage.setItem('transly_llm_style', val)
@@ -459,7 +408,13 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    // 监听本地浏览器插件配对请求（仅主窗口响应并展示，浮窗静默忽略）
+    commands
+      .getPairingTtlSeconds()
+      .then((ttl) => {
+        if (ttl > 0) pairingTtlRef.current = ttl
+      })
+      .catch(() => {})
+
     let unlisten: (() => void) | undefined
     let disposed = false
     listen<{ session_id: string; browser_hint?: string; expires_in?: number }>(
@@ -467,7 +422,8 @@ export default function App() {
       async (event) => {
         setPairingError(null)
         setPairingBusy(false)
-        const expiresIn = event.payload.expires_in ?? PAIRING_TTL_SECONDS
+        const expiresIn =
+          event.payload.expires_in ?? (pairingTtlRef.current > 0 ? pairingTtlRef.current : 60)
         pairingInitialCountdownRef.current = expiresIn
         setPairingRequest({
           sessionId: event.payload.session_id,
@@ -479,7 +435,7 @@ export default function App() {
           await win.show()
           await win.setFocus()
         } catch {
-          // 在无窗口或测试环境下静默回落
+          // 非 Tauri 窗口环境无法显示
         }
       },
     )
@@ -497,10 +453,6 @@ export default function App() {
     }
   }, [])
 
-  // 监听截图覆盖窗的「发送到主窗口」：把文本灌进输入框并立即翻译。
-  //
-  // 这是「OCR 结果可编辑」被砍掉后的替代路径——用户在覆盖窗里看到不满意的
-  // 识别/翻译结果时，送到主窗口精修再重译。
   useEffect(() => {
     let unlisten: (() => void) | undefined
     let disposed = false
@@ -523,7 +475,6 @@ export default function App() {
     }
   }, [])
 
-  // 监听划词原地替换失败事件并弹出 Toast 与桌面原生通知提醒（仅限主窗口处理，防止双窗口重复弹窗）
   useEffect(() => {
     let unlisten: (() => void) | undefined
     let disposed = false
@@ -541,7 +492,7 @@ export default function App() {
             body: `[${event.payload.engine}]: ${event.payload.message}`,
           })
         } catch {
-          // 降级使用内联 Toast 提示
+          // 系统通知不可用时仍保留内联 Toast
         }
       }
     })
@@ -559,7 +510,6 @@ export default function App() {
     }
   }, [t])
 
-  // 启动阶段按需预申请系统通知权限（仅限主窗口，供外部窗口原地替换失败时原生弹出通知）
   useEffect(() => {
     if (
       typeof window !== 'undefined' &&
@@ -570,11 +520,10 @@ export default function App() {
     }
   }, [])
 
-  // 依赖必须是稳定的 sessionId：依赖整个 pairingRequest 对象时，
-  // 倒计时每秒重建一次对象，也会把 setInterval 每秒 clear 一次再重建。
+  // 依赖必须是稳定的 sessionId，避免倒计时每秒重建 pairingRequest 导致频繁重置定时器
   const pairingSessionId = pairingRequest?.sessionId ?? null
-  const pairingCountdownRef = useRef(PAIRING_TTL_SECONDS)
-  const pairingInitialCountdownRef = useRef(PAIRING_TTL_SECONDS)
+  const pairingCountdownRef = useRef(0)
+  const pairingInitialCountdownRef = useRef(0)
 
   useEffect(() => {
     if (!pairingSessionId) return
@@ -598,8 +547,6 @@ export default function App() {
     setPairingError(null)
     try {
       const res = await commands.approvePairing(sessionId)
-      // approve_pairing 失败返回 {status:'error'} 而不是抛错：
-      // 不判断就会在用户实际拒绝授权时照样弹窗消失，且零反馈。
       if (res.status === 'error') {
         setPairingError(res.error)
         return
@@ -632,12 +579,8 @@ export default function App() {
   }
 
   useEffect(() => {
-    // 浮窗不渲染服务状态，这段轮询对它纯属白跑
     if (window.location.hash === '#float') return
 
-    // 本地服务在后台异步启动，失败只进 stderr 时用户完全无感
-    // （扩展端会显示“桌面端未运行”，桌面端却毫无提示）。
-    // 启动需要时间，故轮询数次直到脱离 starting 态。
     let cancelled = false
     let attempts = 0
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -659,13 +602,11 @@ export default function App() {
     poll()
     return () => {
       cancelled = true
-      // 卸载时清掉待触发的下一次轮询，避免残留定时器持续发起 IPC
       if (timer) clearTimeout(timer)
     }
   }, [])
 
   useEffect(() => {
-    // 引擎能力与配置检查：展示批量上限与密钥配置状态
     let cancelled = false
     commands
       .getEngineCapabilities(engine)
@@ -690,7 +631,6 @@ export default function App() {
         setSaveStatus(res.error, true, 2500)
       }
     } catch (err) {
-      // typedError 遇到 Error 实例会直接 rethrow：缺 try/catch 时下面的回滚永不执行
       setCacheEnabled(!val)
       setSaveStatus(
         err instanceof Error && err.message ? err.message : t.settings.statusSaveFailed,
@@ -724,8 +664,7 @@ export default function App() {
       const res = await commands.setShortcut(customShortcut.trim())
       if (res.status === 'ok') {
         setSaveStatus(t.settings.statusShortcutSaved, false, 2000)
-        // 保存成功不等于注册成功：组合键可能被其它软件占用。
-        // 向后端确认真实注册结果，失败时把原因摆到界面上。
+        // 组合键保存成功不代表 OS 注册成功（可能被其他软件占用），需查询真实注册状态
         const status = await commands.getShortcutStatus()
         setShortcutConflict(status.translate_error || '')
       } else {
@@ -818,7 +757,6 @@ export default function App() {
   }
 
   const handleRotateToken = async () => {
-    // 无 in-flight 守卫时可连点：每次都真去动系统凭据库，后一次会把前一次的 Token 作废
     if (rotatingToken) return
     setRotatingToken(true)
     try {
@@ -830,7 +768,6 @@ export default function App() {
         setSaveStatus(res.error, true)
       }
     } catch (err) {
-      // 保留后端具体原因（如凭据管理器不可用），仅在其缺失时回落通用文案
       setSaveStatus(
         err instanceof Error && err.message ? err.message : t.settings.statusTokenRotateFailed,
         true,
@@ -849,7 +786,6 @@ export default function App() {
         setTimeout(() => setTokenCopied(false), 2000)
       })
       .catch((e: unknown) => {
-        // 写入失败时绝不显示「已复制」
         showToastError(e instanceof Error && e.message ? e.message : t.translation.copyFailed)
       })
   }
@@ -872,9 +808,6 @@ export default function App() {
         if (res.status === 'error') throw new Error(res.error)
         setOpenaiKey('')
       }
-      // 保存 LLM 自定义端点与模型名称。
-      // save_llm_config 失败返回 {status:'error'} 而不是抛错：
-      // 不逐个判断就会把失败静默吞掉，最后还谎报「密钥已保存」。
       const deepseekRes = await commands.saveLlmConfig(
         'deepseek',
         deepseekBaseUrl.trim() || null,
@@ -890,7 +823,6 @@ export default function App() {
       checkConfiguredKeys()
       setSaveStatus(t.settings.statusKeysSaved, false, 2500)
     } catch (err) {
-      // 透传后端校验原因（如「API 密钥长度超出限制」），避免退化为无法自查的通用文案
       setSaveStatus(
         err instanceof Error && err.message ? err.message : t.settings.statusSaveFailed,
         true,
@@ -912,8 +844,23 @@ export default function App() {
     }
   }
 
+  const cleanupTestHistory = async (engineId: string) => {
+    try {
+      const histRes = await commands.getTranslationHistory(5, 0)
+      if (histRes.status === 'ok') {
+        const testEntry = histRes.data.find(
+          (item) => item.source_text === 'Hello' && item.engine === engineId,
+        )
+        if (testEntry) {
+          await commands.deleteHistoryEntry(testEntry.cache_key)
+        }
+      }
+    } catch {
+      // 记录清理失败不影响翻译流程
+    }
+  }
+
   const handleTestEngine = async (engineId: string) => {
-    // 1. 若当前输入框中有未保存的输入，先同步持久化以测试最新配置
     try {
       if (engineId === 'deepl' && deeplKey.trim()) {
         const res = await commands.saveApiKey('deepl', deeplKey.trim())
@@ -965,20 +912,7 @@ export default function App() {
       const res = await commands.translate('Hello', 'en', 'zh-CN', engineId)
       const duration = Math.round(performance.now() - start)
 
-      // 2. 避免污染用户翻译历史：测试产生的 'Hello' 记录即测即清
-      try {
-        const histRes = await commands.getTranslationHistory(5, 0)
-        if (histRes.status === 'ok') {
-          const testEntry = histRes.data.find(
-            (item) => item.source_text === 'Hello' && item.engine === engineId,
-          )
-          if (testEntry) {
-            await commands.deleteHistoryEntry(testEntry.cache_key)
-          }
-        }
-      } catch {
-        // 清理失败忽略，不影响主测试结果
-      }
+      await cleanupTestHistory(engineId)
 
       if (!isMountedRef.current) return
       if (res.status === 'ok') {
@@ -1017,31 +951,17 @@ export default function App() {
       try {
         await handleSaveProxyConfig('manual', proxyUrl.trim())
       } catch {
-        // 忽略
+        // 配置保存失败不应阻断连通性测试
       }
     }
 
     setProxyTestStatus({ state: 'testing', message: t.settings.testingConnection })
     const start = performance.now()
     try {
-      // 通过 Google 引擎测试代理是否可用（Google 服务需要代理才能在国内访问）
       const res = await commands.translate('Hello', 'en', 'zh-CN', 'google')
       const duration = Math.round(performance.now() - start)
 
-      // 清除产生的测试记录
-      try {
-        const histRes = await commands.getTranslationHistory(5, 0)
-        if (histRes.status === 'ok') {
-          const testEntry = histRes.data.find(
-            (item) => item.source_text === 'Hello' && item.engine === 'google',
-          )
-          if (testEntry) {
-            await commands.deleteHistoryEntry(testEntry.cache_key)
-          }
-        }
-      } catch {
-        // 忽略
-      }
+      await cleanupTestHistory('google')
 
       if (!isMountedRef.current) return
       if (res.status === 'ok') {
@@ -1115,7 +1035,6 @@ export default function App() {
         setTimeout(() => setCopied(false), 2000)
       })
       .catch((e: unknown) => {
-        // 写入失败时绝不显示「已复制」
         showToastError(e instanceof Error && e.message ? e.message : t.translation.copyFailed)
       })
   }
@@ -1142,9 +1061,7 @@ export default function App() {
       if (res.status === 'ok') {
         const text = res.data.trim()
         setSourceText(text)
-        // OCR 文本来自剪贴板**图片**，并非剪贴板文本监听链路，
-        // source 必须是 input，否则两条链路在任务状态里被混为一谈。
-        // debounceMs: 0 立即投递统一任务状态机，秒级出译文
+        // 图片 OCR 结果走主输入框链路，source 须为 input 以区分文本剪贴板监听
         runner.run(text, { source: 'input', debounceMs: 0 })
       } else {
         const errMap = t.ocrError
@@ -1158,7 +1075,6 @@ export default function App() {
   }
 
   const handleOcrClipboard = () => {
-    // 已输入的文本没有撤销路径：写了半篇长文再误点一次就永久丢失，必须先确认
     if (sourceText.trim()) {
       setOcrConfirmOpen(true)
       return
@@ -1166,7 +1082,6 @@ export default function App() {
     void runOcrClipboard()
   }
 
-  /** 触发截图翻译（主窗口按钮入口）。失败时用 t.ocrError 映射文案，不透传硬编码中文。 */
   const handleScreenshot = async () => {
     setOcrError(null)
     try {
@@ -1180,7 +1095,6 @@ export default function App() {
     }
   }
 
-  /** 快捷对调源与目标语言并支持反向翻译 */
   const handleSwapLanguages = () => {
     const currentTarget = runner.snapshot.effectiveTargetLang || targetLang
     const currentDetected = runner.snapshot.detectedLang
@@ -1215,7 +1129,6 @@ export default function App() {
     }
   }
 
-  /** 在翻译工作区直接使用并激活历史记录条目 */
   const handleUseHistoryEntry = (entry: CacheEntry) => {
     setSourceText(entry.source_text)
     setTargetLang(entry.target_lang)
@@ -1229,7 +1142,6 @@ export default function App() {
 
   return (
     <div className="flex h-screen flex-col bg-slate-50 dark:bg-slate-950 font-sans text-slate-800 dark:text-slate-100">
-      {/* 顶部标题栏 */}
       <header className="flex h-12 items-center justify-between border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4">
         <div className="flex items-center gap-2">
           <Languages className="h-5 w-5 text-indigo-600 dark:text-indigo-400" />
@@ -1265,9 +1177,7 @@ export default function App() {
         </div>
       </header>
 
-      {/* 翻译工作区 */}
       <main className="flex flex-1 flex-col p-4 gap-4">
-        {/* 顶层 Tab：翻译工作区 / 翻译历史 */}
         <div className="flex items-center gap-1">
           <button
             data-testid="tab-translate"
@@ -1328,10 +1238,8 @@ export default function App() {
                     onChange={(e) => {
                       const newLang = e.target.value
                       setTargetLang(newLang)
-                      // 已有文本时立即用新语言重跑：setState 是异步的，
-                      // 必须把新值随调用同步传入并锁死（forceTargetLang），
-                      // 否则会沿用旧语言，或让「中译中」润色被智能对转改写成英文。
                       if (sourceText.trim()) {
+                        // setState 异步且须锁死目标语言，避免「中译中」润色被智能对转改写为英文
                         runner.run(sourceText, {
                           source: 'input',
                           targetLang: newLang,
@@ -1369,7 +1277,6 @@ export default function App() {
                   onChange={(e) => {
                     const newEng = e.target.value
                     setEngine(newEng)
-                    // 已有文本时立即用新引擎重跑（setState 异步，须同步传入新值）
                     if (sourceText.trim()) {
                       runner.run(sourceText, {
                         source: 'input',
@@ -1405,7 +1312,6 @@ export default function App() {
                   onChange={(e) => {
                     const v = e.target.value
                     setSourceText(v)
-                    // 即输即译：500ms 防抖，新输入立即作废上一代在途结果
                     runner.run(v, { source: 'input', debounceMs: 500 })
                   }}
                   onKeyDown={(e) => {
@@ -1528,8 +1434,6 @@ export default function App() {
                       onClick={() =>
                         runner.run(sourceText, {
                           source: 'input',
-                          // 用户已在下拉框显式选定目标语言，必须锁死它：
-                          // 否则「中译中」润色场景会被智能对转逻辑改写成英文。
                           forceTargetLang: true,
                         })
                       }
@@ -1623,617 +1527,110 @@ export default function App() {
           <DocumentPanel t={t} targetLang={targetLang} engine={engine} />
         )}
       </main>
-      {/* 设置与密钥配置模态框 */}
-      {showSettings && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-4">
-          <div
-            ref={settingsDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={SETTINGS_DIALOG_TITLE_ID}
-            tabIndex={-1}
-            className="flex max-h-[85vh] w-[480px] flex-col rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl"
-          >
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3 shrink-0">
-              <div className="flex items-center gap-2">
-                <Settings className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-                <h3
-                  id={SETTINGS_DIALOG_TITLE_ID}
-                  className="font-semibold text-slate-800 dark:text-slate-100 text-sm"
-                >
-                  {t.settings.title}
-                </h3>
-              </div>
-              <button
-                onClick={() => setShowSettings(false)}
-                aria-label={t.translation.btnClose}
-                className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-600 dark:hover:text-slate-300"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
+      <SettingsModal
+        open={showSettings}
+        onClose={closeSettings}
+        locale={locale}
+        t={t}
+        theme={theme}
+        setTheme={setTheme}
+        deeplKey={deeplKey}
+        setDeeplKey={setDeeplKey}
+        deeplConfigured={deeplConfigured}
+        deepseekKey={deepseekKey}
+        setDeepseekKey={setDeepseekKey}
+        deepseekConfigured={deepseekConfigured}
+        openaiKey={openaiKey}
+        setOpenaiKey={setOpenaiKey}
+        openaiConfigured={openaiConfigured}
+        showDeeplKey={showDeeplKey}
+        setShowDeeplKey={setShowDeeplKey}
+        showDeepseekKey={showDeepseekKey}
+        setShowDeepseekKey={setShowDeepseekKey}
+        showOpenaiKey={showOpenaiKey}
+        setShowOpenaiKey={setShowOpenaiKey}
+        deepseekBaseUrl={deepseekBaseUrl}
+        setDeepseekBaseUrl={setDeepseekBaseUrl}
+        deepseekModel={deepseekModel}
+        setDeepseekModel={setDeepseekModel}
+        openaiBaseUrl={openaiBaseUrl}
+        setOpenaiBaseUrl={setOpenaiBaseUrl}
+        openaiModel={openaiModel}
+        setOpenaiModel={setOpenaiModel}
+        engineTestStatus={engineTestStatus}
+        handleTestEngine={handleTestEngine}
+        handleDeleteKey={handleDeleteKey}
+        handleSaveKeys={handleSaveKeys}
+        customShortcut={customShortcut}
+        setCustomShortcut={setCustomShortcut}
+        handleSaveShortcut={handleSaveShortcut}
+        shortcutConflict={shortcutConflict}
+        customReplaceShortcut={customReplaceShortcut}
+        setCustomReplaceShortcut={setCustomReplaceShortcut}
+        handleSaveReplaceShortcut={handleSaveReplaceShortcut}
+        replaceShortcutConflict={replaceShortcutConflict}
+        customScreenshotShortcut={customScreenshotShortcut}
+        setCustomScreenshotShortcut={setCustomScreenshotShortcut}
+        handleSaveScreenshotShortcut={handleSaveScreenshotShortcut}
+        screenshotShortcutConflict={screenshotShortcutConflict}
+        preferredReplaceEngine={preferredReplaceEngine}
+        handleSavePreferredReplaceEngine={handleSavePreferredReplaceEngine}
+        llmStyle={llmStyle}
+        setLlmStyle={setLlmStyle}
+        proxyMode={proxyMode}
+        setProxyMode={setProxyMode}
+        proxyUrl={proxyUrl}
+        setProxyUrl={setProxyUrl}
+        proxySaving={proxySaving}
+        handleSaveProxyConfig={handleSaveProxyConfig}
+        handleTestProxy={handleTestProxy}
+        proxyTestStatus={proxyTestStatus}
+        clipboardMonitor={clipboardMonitor}
+        handleToggleClipboardMonitor={handleToggleClipboardMonitor}
+        handleRotateToken={handleRotateToken}
+        rotatingToken={rotatingToken}
+        serverStatus={serverStatus}
+        offlineStatus={offlineStatus}
+        cacheEnabled={cacheEnabled}
+        handleToggleCacheEnabled={handleToggleCacheEnabled}
+        glossaryList={glossaryList}
+        glossarySearch={glossarySearch}
+        glossarySource={glossarySource}
+        glossaryTarget={glossaryTarget}
+        glossaryMatchCase={glossaryMatchCase}
+        setGlossarySearch={setGlossarySearch}
+        setGlossarySource={setGlossarySource}
+        setGlossaryTarget={setGlossaryTarget}
+        setGlossaryMatchCase={setGlossaryMatchCase}
+        handleAddGlossary={handleAddGlossary}
+        handleDeleteGlossary={handleDeleteGlossary}
+        loadGlossaryList={loadGlossaryList}
+        saveStatus={saveStatus}
+        saveStatusIsError={saveStatusIsError}
+        setSaveStatus={setSaveStatus}
+      />
 
-            <div className="mt-4 flex flex-1 flex-col gap-4 overflow-y-auto pr-1 text-xs">
-              {/* 外观主题设置 */}
-              <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/80 p-3 border border-slate-100 dark:border-slate-800">
-                <span className="font-medium text-slate-700 dark:text-slate-200">
-                  {t.settings.themeTitle}
-                </span>
-                <div className="flex items-center gap-1">
-                  {THEME_VALUES.map((mode) => (
-                    <button
-                      key={mode}
-                      onClick={() => setTheme(mode)}
-                      className={`rounded px-2.5 py-1 text-xs font-medium transition-colors ${
-                        theme === mode
-                          ? 'bg-indigo-600 text-white'
-                          : 'bg-white dark:bg-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-600 border border-slate-200 dark:border-slate-600'
-                      }`}
-                    >
-                      {mode === 'light'
-                        ? t.settings.themeLight
-                        : mode === 'dark'
-                          ? t.settings.themeDark
-                          : t.settings.themeSystem}
-                    </button>
-                  ))}
-                </div>
-              </div>
+      <PairingDialog
+        request={pairingRequest}
+        busy={pairingBusy}
+        error={pairingError}
+        t={t}
+        onApprove={handleApprovePairing}
+        onReject={handleRejectPairing}
+        onClose={closePairing}
+      />
 
-              {/* API 密钥管理 */}
-              <CredentialsSection
-                t={t}
-                deeplKey={deeplKey}
-                setDeeplKey={setDeeplKey}
-                deeplConfigured={deeplConfigured}
-                deepseekKey={deepseekKey}
-                setDeepseekKey={setDeepseekKey}
-                deepseekConfigured={deepseekConfigured}
-                openaiKey={openaiKey}
-                setOpenaiKey={setOpenaiKey}
-                openaiConfigured={openaiConfigured}
-                showDeeplKey={showDeeplKey}
-                setShowDeeplKey={setShowDeeplKey}
-                showDeepseekKey={showDeepseekKey}
-                setShowDeepseekKey={setShowDeepseekKey}
-                showOpenaiKey={showOpenaiKey}
-                setShowOpenaiKey={setShowOpenaiKey}
-                deepseekBaseUrl={deepseekBaseUrl}
-                setDeepseekBaseUrl={setDeepseekBaseUrl}
-                deepseekModel={deepseekModel}
-                setDeepseekModel={setDeepseekModel}
-                openaiBaseUrl={openaiBaseUrl}
-                setOpenaiBaseUrl={setOpenaiBaseUrl}
-                openaiModel={openaiModel}
-                setOpenaiModel={setOpenaiModel}
-                engineTestStatus={engineTestStatus}
-                handleTestEngine={handleTestEngine}
-                handleDeleteKey={handleDeleteKey}
-                handleSaveKeys={handleSaveKeys}
-              />
+      <OcrConfirmDialog
+        open={ocrConfirmOpen}
+        sourceTextLength={sourceText.length}
+        t={t}
+        onClose={closeOcrConfirm}
+        onConfirm={() => {
+          setOcrConfirmOpen(false)
+          void runOcrClipboard()
+        }}
+      />
 
-              {/* 全局划词快捷键设置 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div>
-                  <div className="font-medium text-slate-700 dark:text-slate-200">
-                    {t.settings.shortcutTitle}
-                  </div>
-                  <div className="text-[11px] text-slate-400">{t.settings.shortcutDesc}</div>
-                </div>
-                <ShortcutRecorder
-                  value={customShortcut}
-                  onChange={setCustomShortcut}
-                  onSave={handleSaveShortcut}
-                  t={t}
-                />
-                {shortcutConflict && (
-                  <div role="alert" className="text-[11px] text-amber-700 dark:text-amber-400">
-                    {t.settings.shortcutRegisterFailed}: {shortcutConflict}
-                  </div>
-                )}
-              </div>
-
-              {/* 划词原地替换快捷键设置 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div>
-                  <div className="font-medium text-slate-700 dark:text-slate-200">
-                    {t.settings.replaceShortcutTitle}
-                  </div>
-                  <div className="text-[11px] text-slate-400">{t.settings.replaceShortcutDesc}</div>
-                </div>
-                <ShortcutRecorder
-                  value={customReplaceShortcut}
-                  onChange={setCustomReplaceShortcut}
-                  onSave={handleSaveReplaceShortcut}
-                  t={t}
-                />
-                {replaceShortcutConflict && (
-                  <div role="alert" className="text-[11px] text-amber-700 dark:text-amber-400">
-                    {t.settings.shortcutRegisterFailed}: {replaceShortcutConflict}
-                  </div>
-                )}
-              </div>
-
-              {/* 截图翻译快捷键设置 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div>
-                  <div className="font-medium text-slate-700 dark:text-slate-200">
-                    {t.translation.screenshotShortcutTitle}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {t.translation.screenshotShortcutDesc}
-                  </div>
-                </div>
-                <ShortcutRecorder
-                  value={customScreenshotShortcut}
-                  onChange={setCustomScreenshotShortcut}
-                  onSave={handleSaveScreenshotShortcut}
-                  t={t}
-                />
-                {screenshotShortcutConflict && (
-                  <div role="alert" className="text-[11px] text-amber-700 dark:text-amber-400">
-                    {t.settings.shortcutRegisterFailed}: {screenshotShortcutConflict}
-                  </div>
-                )}
-              </div>
-
-              {/* 划词原地替换首选引擎设置 */}
-              <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div>
-                  <div className="font-medium text-slate-700 dark:text-slate-200">
-                    {t.settings.preferredReplaceEngine}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {t.settings.preferredReplaceEngineDesc}
-                  </div>
-                </div>
-                <select
-                  value={preferredReplaceEngine}
-                  onChange={(e) => handleSavePreferredReplaceEngine(e.target.value)}
-                  className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-500 cursor-pointer"
-                >
-                  <option value="google">{t.translation.engineGoogle}</option>
-                  <option value="offline">{t.translation.engineOffline}</option>
-                  <option value="deepl">{t.translation.engineDeepl}</option>
-                  <option value="deepseek">{t.translation.engineDeepseek}</option>
-                  <option value="openai">{t.translation.engineOpenai}</option>
-                </select>
-              </div>
-
-              {/* LLM 风格偏好设置 */}
-              <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div>
-                  <div className="font-medium text-slate-700 dark:text-slate-200">
-                    {t.settings.llmStyleTitle}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {llmStyle === 'general' && t.settings.llmStyleGeneral}
-                    {llmStyle === 'academic' && t.settings.llmStyleAcademic}
-                    {llmStyle === 'literary' && t.settings.llmStyleLiterary}
-                    {llmStyle === 'business' && t.settings.llmStyleBusiness}
-                  </div>
-                </div>
-                <select
-                  value={llmStyle}
-                  onChange={(e) => {
-                    const val = parseLlmStylePreference(e.target.value)
-                    setLlmStyle(val)
-                    localStorage.setItem('transly_llm_style', val)
-                    commands.saveLlmStyle(val).catch((err) => {
-                      console.warn('[Transly] 保存 LLM 风格到后端失败:', err)
-                    })
-                  }}
-                  className="rounded border border-slate-200 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-500 cursor-pointer"
-                >
-                  <option value="general">{t.settings.llmStyleGeneral}</option>
-                  <option value="academic">{t.settings.llmStyleAcademic}</option>
-                  <option value="literary">{t.settings.llmStyleLiterary}</option>
-                  <option value="business">{t.settings.llmStyleBusiness}</option>
-                </select>
-              </div>
-
-              {/* 网络代理设置 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-medium text-slate-700 dark:text-slate-200">
-                      {t.settings.proxyTitle}
-                    </div>
-                    <div className="text-[11px] text-slate-400">{t.settings.proxyDesc}</div>
-                  </div>
-                  <select
-                    value={proxyMode}
-                    onChange={(e) => {
-                      const newMode = e.target.value as ProxyMode
-                      setProxyMode(newMode)
-                      if (newMode !== 'manual') {
-                        handleSaveProxyConfig(newMode, proxyUrl)
-                      }
-                    }}
-                    className="rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2 py-1 text-xs text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-500 cursor-pointer"
-                  >
-                    <option value="auto">{t.settings.proxyModeAuto}</option>
-                    <option value="system">{t.settings.proxyModeSystem}</option>
-                    <option value="manual">{t.settings.proxyModeManual}</option>
-                    <option value="none">{t.settings.proxyModeNone}</option>
-                  </select>
-                </div>
-                {proxyMode === 'manual' && (
-                  <div className="mt-1 flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={proxyUrl}
-                      onChange={(e) => setProxyUrl(e.target.value)}
-                      placeholder={t.settings.proxyUrlPlaceholder}
-                      className="flex-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-2.5 py-1 text-xs text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-500 font-mono"
-                    />
-                    <button
-                      onClick={() => handleSaveProxyConfig('manual', proxyUrl)}
-                      disabled={proxySaving || !proxyUrl.trim()}
-                      className="rounded bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 disabled:opacity-50 transition-colors"
-                    >
-                      {proxySaving ? '...' : t.settings.btnSaveProxy}
-                    </button>
-                  </div>
-                )}
-                <div className="flex items-center justify-between pt-1 min-h-[16px]">
-                  <button
-                    type="button"
-                    onClick={handleTestProxy}
-                    disabled={proxyTestStatus?.state === 'testing'}
-                    className="flex items-center gap-1 text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline disabled:opacity-50"
-                  >
-                    <Activity
-                      className={`h-3 w-3 ${proxyTestStatus?.state === 'testing' ? 'animate-spin' : ''}`}
-                    />
-                    <span>
-                      {proxyTestStatus?.state === 'testing'
-                        ? t.settings.testingConnection
-                        : t.settings.testConnection}
-                    </span>
-                  </button>
-                  {proxyTestStatus && (
-                    <span
-                      className={`text-[10px] ${proxyTestStatus.state === 'success' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}
-                    >
-                      {proxyTestStatus.message}
-                    </span>
-                  )}
-                </div>
-              </div>
-
-              {/* 剪贴板监听开关 */}
-              <div className="flex items-center justify-between rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div>
-                  <div className="font-medium text-slate-700 dark:text-slate-200">
-                    {t.settings.clipboardMonitorLabel}
-                  </div>
-                  <div className="text-[11px] text-slate-400">
-                    {t.settings.clipboardMonitorDesc}
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={clipboardMonitor}
-                  onChange={handleToggleClipboardMonitor}
-                  className="h-4 w-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                />
-              </div>
-
-              {/* 插件通信 Token 轮换管理 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-medium text-slate-700 dark:text-slate-200">
-                      {t.settings.tokenRotateTitle}
-                    </div>
-                    <div className="text-[11px] text-slate-400">{t.settings.tokenRotateDesc}</div>
-                  </div>
-                  <button
-                    onClick={handleRotateToken}
-                    disabled={rotatingToken}
-                    className="rounded border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-950/60 px-2.5 py-1 text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 disabled:opacity-50"
-                  >
-                    {t.settings.btnRotateToken}
-                  </button>
-                </div>
-                {/* 本地扩展服务状态：启动失败（如端口被占）此前只进 stderr，
-                    用户只能看到扩展端“桌面端未运行”而无法自查 */}
-                <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-700 pt-2">
-                  <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {t.settings.serverStatusTitle}
-                  </div>
-                  <span
-                    className={
-                      serverStatus?.state === 'running'
-                        ? 'text-[11px] font-medium text-emerald-600 dark:text-emerald-400'
-                        : serverStatus?.state === 'failed'
-                          ? 'text-[11px] font-medium text-rose-600 dark:text-rose-400'
-                          : 'text-[11px] text-slate-400'
-                    }
-                  >
-                    {serverStatus?.state === 'running'
-                      ? t.settings.serverStatusRunning
-                      : serverStatus?.state === 'failed'
-                        ? t.settings.serverStatusFailed
-                        : t.settings.serverStatusStarting}
-                  </span>
-                </div>
-                {serverStatus?.state === 'failed' && (
-                  <div className="rounded bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-900/60 px-2 py-1 text-[11px] leading-snug text-rose-600 dark:text-rose-400">
-                    {serverStatus.reason}
-                  </div>
-                )}
-              </div>
-
-              {/* 纯本地离线引擎与模型 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-medium text-slate-700 dark:text-slate-200">
-                      {t.settings.offlineSectionTitle}
-                    </div>
-                    <div className="text-[11px] text-slate-400">
-                      {t.settings.offlineSectionDesc}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-1.5 pt-1 text-[11px]">
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">
-                      {t.settings.offlineLexiconCount.replace(
-                        '{n}',
-                        String(offlineStatus?.lexicon_entries_count || 100),
-                      )}
-                    </span>
-                    <span className="inline-flex items-center text-emerald-600 dark:text-emerald-400 font-medium">
-                      {t.settings.offlineStatusReady}
-                    </span>
-                  </div>
-
-                  <div className="flex items-center justify-between">
-                    <span className="text-slate-500 dark:text-slate-400">
-                      {offlineStatus?.has_local_model
-                        ? t.settings.offlineModelDetected.replace(
-                            '{name}',
-                            offlineStatus.local_model_name || '',
-                          )
-                        : t.settings.offlineModelNotDetected}
-                    </span>
-                    <span
-                      className={
-                        offlineStatus?.has_local_model
-                          ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                          : 'text-slate-400'
-                      }
-                    >
-                      {offlineStatus?.has_local_model
-                        ? t.settings.offlineModelLoaded
-                        : t.settings.offlineLexiconOnly}
-                    </span>
-                  </div>
-
-                  {offlineStatus?.model_dir && (
-                    <div className="mt-1 flex flex-col gap-1">
-                      <span className="text-[10px] text-slate-400">
-                        {t.settings.offlineModelDirLabel}
-                      </span>
-                      <code className="block rounded bg-slate-100 dark:bg-slate-900 px-2 py-1 font-mono text-[10px] text-slate-600 dark:text-slate-300 break-all select-all">
-                        {offlineStatus.model_dir}
-                      </code>
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              {/* 软件更新 */}
-              <UpdateSection locale={locale} />
-
-              {/* 缓存数据管理 */}
-              <div className="flex flex-col gap-2 rounded-lg bg-slate-50 dark:bg-slate-800/60 p-3 border border-slate-100 dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <div className="font-medium text-slate-700 dark:text-slate-200">
-                      {t.settings.cachePersistTitle}
-                    </div>
-                    <div className="text-[11px] text-slate-400">{t.settings.cachePersistDesc}</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={cacheEnabled}
-                    onChange={handleToggleCacheEnabled}
-                    className="h-4 w-4 rounded text-indigo-600 focus:ring-indigo-500 cursor-pointer"
-                  />
-                </div>
-                <div className="flex items-center justify-between border-t border-slate-200 dark:border-slate-700 pt-2 mt-1">
-                  <div>
-                    <div className="font-medium text-slate-700 dark:text-slate-200">
-                      {t.settings.cacheClearTitle}
-                    </div>
-                    <div className="text-[11px] text-slate-400">{t.settings.cacheClearDesc}</div>
-                  </div>
-                  <button
-                    onClick={async () => {
-                      // 与设置面板其他操作一致：失败必须可见，不得静默无反馈
-                      try {
-                        const res = await commands.clearCache()
-                        if (res.status === 'ok') {
-                          setSaveStatus(
-                            t.settings.statusCacheCleared.replace('{n}', String(res.data)),
-                            false,
-                            2000,
-                          )
-                        } else {
-                          setSaveStatus(res.error, true, 2000)
-                        }
-                      } catch (err) {
-                        setSaveStatus(
-                          err instanceof Error && err.message
-                            ? err.message
-                            : t.settings.statusCacheClearFailed,
-                          true,
-                          2000,
-                        )
-                      }
-                    }}
-                    className="rounded border border-rose-200 dark:border-rose-900/60 bg-rose-50 dark:bg-rose-950/50 px-2.5 py-1 text-[11px] font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50"
-                  >
-                    {t.settings.btnClearCache}
-                  </button>
-                </div>
-              </div>
-
-              <GlossarySection
-                t={t}
-                glossaryList={glossaryList}
-                glossarySearch={glossarySearch}
-                glossarySource={glossarySource}
-                glossaryTarget={glossaryTarget}
-                glossaryMatchCase={glossaryMatchCase}
-                setGlossarySearch={setGlossarySearch}
-                setGlossarySource={setGlossarySource}
-                setGlossaryTarget={setGlossaryTarget}
-                setGlossaryMatchCase={setGlossaryMatchCase}
-                handleAddGlossary={handleAddGlossary}
-                handleDeleteGlossary={handleDeleteGlossary}
-                loadGlossaryList={loadGlossaryList}
-                onMessage={(message, isError) => {
-                  setSaveStatus(message, isError)
-                  setTimeout(() => setSaveStatus(null), 3000)
-                }}
-              />
-
-              {saveStatus && (
-                <div
-                  role={saveStatusIsError ? 'alert' : 'status'}
-                  className={`rounded border p-2 text-center font-medium ${
-                    saveStatusIsError
-                      ? 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400'
-                      : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-900/60 text-emerald-700 dark:text-emerald-400'
-                  }`}
-                >
-                  {saveStatus}
-                </div>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 浏览器扩展配对确认浮层 */}
-      {pairingRequest && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4 animate-in fade-in duration-200">
-          <div
-            ref={pairingDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby={PAIRING_DIALOG_TITLE_ID}
-            tabIndex={-1}
-            className="w-full max-w-sm rounded-xl bg-white dark:bg-slate-900 p-5 shadow-2xl border border-indigo-100 dark:border-indigo-900 flex flex-col gap-4"
-          >
-            <div className="flex items-start gap-3">
-              <div className="rounded-full bg-indigo-50 dark:bg-indigo-950/60 p-2 text-indigo-600 dark:text-indigo-400">
-                <Key className="h-6 w-6" />
-              </div>
-              <div className="flex-1">
-                <h3
-                  id={PAIRING_DIALOG_TITLE_ID}
-                  className="font-semibold text-slate-800 dark:text-slate-100 text-sm"
-                >
-                  {t.app.pairingModalTitle}
-                </h3>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
-                  {t.app.pairingModalDesc}
-                </p>
-                {pairingRequest.browserHint && (
-                  <p className="text-[11px] text-slate-400 mt-1">
-                    {t.app.pairingBrowserLabel}
-                    <span className="font-medium text-slate-600">{pairingRequest.browserHint}</span>
-                  </p>
-                )}
-              </div>
-            </div>
-
-            {pairingError && (
-              <div
-                role="alert"
-                className="rounded bg-rose-50 border border-rose-200 px-2 py-1 text-[11px] leading-snug text-rose-600"
-              >
-                {pairingError}
-              </div>
-            )}
-
-            <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
-              <button
-                onClick={() => handleRejectPairing(pairingRequest.sessionId)}
-                disabled={pairingBusy}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-100 transition-colors disabled:opacity-50"
-              >
-                {t.app.pairingReject}
-              </button>
-              <button
-                onClick={() => handleApprovePairing(pairingRequest.sessionId)}
-                disabled={pairingBusy}
-                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm hover:bg-indigo-700 transition-colors flex items-center gap-1.5 disabled:opacity-50"
-              >
-                <span>{t.app.pairingAllow}</span>
-                <span className="text-[10px] bg-indigo-700/60 rounded px-1">
-                  {pairingRequest.countdown}
-                  {t.app.pairingExpiresIn}
-                </span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* OCR 覆盖确认：识别结果会不可撤销地替换已输入的文本 */}
-      {ocrConfirmOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-sm p-4">
-          <div
-            ref={ocrDialogRef}
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby={OCR_DIALOG_TITLE_ID}
-            aria-describedby={OCR_DIALOG_DESC_ID}
-            tabIndex={-1}
-            className="flex w-full max-w-sm flex-col gap-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xl"
-          >
-            <h3
-              id={OCR_DIALOG_TITLE_ID}
-              className="text-sm font-semibold text-slate-800 dark:text-slate-100"
-            >
-              {t.translation.ocrOverwriteTitle}
-            </h3>
-            <p
-              id={OCR_DIALOG_DESC_ID}
-              className="text-xs leading-relaxed text-slate-500 dark:text-slate-400"
-            >
-              {t.translation.ocrOverwriteDesc.replace('{n}', String(sourceText.length))}
-            </p>
-            <div className="flex items-center justify-end gap-2 border-t border-slate-100 dark:border-slate-800 pt-3">
-              <button
-                onClick={closeOcrConfirm}
-                className="rounded-lg px-3 py-1.5 text-xs font-medium text-slate-600 dark:text-slate-300 transition-colors hover:bg-slate-100 dark:hover:bg-slate-800"
-              >
-                {t.task.btnCancel}
-              </button>
-              <button
-                onClick={() => {
-                  setOcrConfirmOpen(false)
-                  void runOcrClipboard()
-                }}
-                className="rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white shadow-sm transition-colors hover:bg-indigo-700"
-              >
-                {t.translation.ocrOverwriteConfirm}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* 瞬时错误提示（剪贴板写入失败等）：saveStatus 只在设置面板内可见 */}
       {toastError && (
         <div
           role="alert"

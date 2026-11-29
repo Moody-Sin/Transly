@@ -26,14 +26,13 @@ test('富文本占位聚合：识别多个行内标签并生成占位段落', ()
 })
 
 test('富文本译文回填拆分：占位符准确定位并在不同语序下还原结构', () => {
-  // 原文: "Please click ⟦T_1⟧ to start." -> 翻译: "请点击⟦T_1⟧立即开始。"
   const translated = '请点击⟦T_1⟧立即开始。'
   const mapping = new Map([['⟦T_1⟧', 't1']])
   const restored = restoreRichTextComposite(translated, ['t0', 't2'], mapping)
 
   assert.ok(restored)
   assert.equal(restored.get('t0'), '请点击')
-  assert.equal(restored.get('t1'), '') // 占位符位置
+  assert.equal(restored.get('t1'), '')
   assert.equal(restored.get('t2'), '立即开始。')
 })
 
@@ -67,7 +66,6 @@ test('富文本占位缺失降级：若引擎丢失占位符，返回 null 触�
 })
 
 test('富文本段落以行内标签开头时准确生成与还原（isInline 显式支持）', () => {
-  // <p><a href="...">Google</a> is a powerful search engine.</p>
   const parts = [
     { id: 't0', text: 'Google', isInline: true },
     { id: 't1', text: ' is a powerful search engine.', isInline: false },
@@ -86,7 +84,6 @@ test('富文本段落以行内标签开头时准确生成与还原（isInline �
 })
 
 test('富文本段落以行内标签结尾且包含连续行内标签时准确还原', () => {
-  // <p>Visit <b>Site</b><i>Link</i></p>
   const parts = [
     { id: 't0', text: 'Visit ', isInline: false },
     { id: 't1', text: 'Site', isInline: true },
@@ -145,7 +142,6 @@ test('富文本容错：大模型在占位符括线内插入空格时仍可准�
   const comp = buildRichTextComposite(parts, true)
   assert.equal(comp.compositeText, 'Visit ⟦T_1⟧Transly⟦/T_1⟧ now.')
 
-  // 模拟大模型在特殊括号内插入空格的典型变形
   const translatedWithSpaces = '立即访问 ⟦ T_1 ⟧ 译思 ⟦ /T_1 ⟧ 。'
   const restored = restoreRichTextComposite(
     translatedWithSpaces,
@@ -159,10 +155,6 @@ test('富文本容错：大模型在占位符括线内插入空格时仍可准�
 })
 
 test('富文本占位重复校验：重复 Token 顶替缺失占位符时严格返回 null', () => {
-  // 原文结构：'Please check ⟨T_1⟩Important Doc⟨/T_1⟩ and ⟨T_3⟩Notice⟨/T_3⟩.'
-  // 大模型误把 ⟦T_3⟧ 输出成了第二个 ⟦T_1⟧：
-  // tokens.length 仍是 2，与 placeholderToId.size 相等，
-  // 若只校验数量就会绕过校验、导致 p3 漏翻且 p1 被重复回填。
   const parts: TextPart[] = [
     { id: 'p0', text: 'Please check ', isInline: false },
     { id: 'p1', text: 'Important Doc', isInline: true },
@@ -185,7 +177,6 @@ test('富文本占位重复校验：重复 Token 顶替缺失占位符时严格�
 })
 
 test('富文本文语序调换校验：占位符顺序被打乱时返回 null 而非错配回填', () => {
-  // 原文: 'Please visit [our site] before you [download] the app.'
   const parts: TextPart[] = [
     { id: 'p0', text: 'Please visit ', isInline: false },
     { id: 'p1', text: 'our site', isInline: true },
@@ -197,7 +188,6 @@ test('富文本文语序调换校验：占位符顺序被打乱时返回 null �
   const placeholderToId = new Map<string, string>()
   for (const [id, ph] of comp.idToPlaceholder) placeholderToId.set(ph, id)
 
-  // 引擎倒装：把 ⟦T_3⟧ 块整体挪到 ⟦T_1⟧ 之前
   const reordered = '请⟦T_3⟧下载⟦/T_3⟧应用前，先访问⟦T_1⟧我们的站点⟦/T_1⟧。'
   const restored = restoreRichTextComposite(reordered, comp.baseSlots || [], placeholderToId)
 
@@ -209,7 +199,6 @@ test('富文本文语序调换校验：占位符顺序被打乱时返回 null �
 })
 
 test('富文本正常语序不受语序校验影响（回归护栏）', () => {
-  // 与上一用例相同的原文结构，但引擎**未**调换顺序 —— 必须正常还原
   const parts: TextPart[] = [
     { id: 'p0', text: 'Please visit ', isInline: false },
     { id: 'p1', text: 'our site', isInline: true },

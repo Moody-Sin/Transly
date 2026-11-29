@@ -1,8 +1,3 @@
-//! 文档与字幕翻译模块（纯逻辑，无平台依赖）
-//!
-//! 支持 `.txt`（纯文本）、`.md`（Markdown）、`.srt`（SubRip 字幕）格式。
-//! 严格保障原文档结构、Markdown 代码块与公式、SRT 序号和时间轴 100% 保真。
-
 pub mod html;
 pub mod json;
 pub mod md;
@@ -15,15 +10,12 @@ pub use md::parse_md;
 pub use srt::parse_srt;
 pub use txt::parse_txt;
 
-/// 重构闭包类型别名
 pub type DocumentReconstructor = Box<dyn FnOnce(Vec<String>) -> String + Send + Sync>;
-/// 文档解析结果（文本块集合与对应重构闭包）
 pub type ParsedDocument = (Vec<String>, DocumentReconstructor);
 
 use crate::engine::{plan_batch_ranges, translate_batch_with_cache, BatchPipelineDeps};
 use crate::{Result, TranslationRequest};
 
-/// 支持的文档格式
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, specta::Type)]
 #[serde(rename_all = "lowercase")]
 pub enum DocumentFormat {
@@ -49,25 +41,17 @@ impl std::str::FromStr for DocumentFormat {
     }
 }
 
-/// 文档翻译执行结果
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct DocumentTranslateOutcome {
-    /// 翻译并按原格式完整重构后的文档内容
     pub translated_content: String,
-    /// 文档拆分出的总待翻译块数
     pub total_chunks: u32,
-    /// 成功翻译的块数
     pub translated_chunks: u32,
-    /// 命中本地缓存的块数
     pub cache_hits: u32,
-    /// 实际执行翻译的引擎名称
     pub engine: String,
 }
 
-/// 文档翻译进度回调参数：(当前已处理待翻块数, 待翻总块数, 缓存命中块数)
 pub type DocumentProgressCallback<'a> = Box<dyn FnMut(u32, u32, u32) + Send + 'a>;
 
-/// 执行文档全量翻译与重构流水线（无进度回调简易入口）。
 pub async fn translate_document_content(
     deps: BatchPipelineDeps<'_>,
     content: &str,
@@ -87,14 +71,6 @@ pub async fn translate_document_content(
     .await
 }
 
-/// 执行文档全量翻译与重构流水线，支持流式进度回调与主动取消信号。
-///
-/// 遵循原则：
-/// 1. 分片上限守卫：严格通过 `plan_batch_ranges` 将待翻译块切分为受控批次，绝不超 `MAX_BATCH_ITEMS` 与 `MAX_BATCH_TOTAL_CHARS`；
-/// 2. 逐项容错隔离：若个别块翻译失败，安全回退到该块原文（fail-closed），绝不因个别报错中断或损坏整篇文档；
-/// 3. 格式保真重构：重构阶段将译文填回原始定界槽位，保留空行、代码块、时间轴等非翻译结构；
-/// 4. 批次级响应取消：在批次循环前检测取消信号，立即中断后续请求与 Token 消耗；
-/// 5. 实时进度广播：单批完成立即触发回调，上层可即刻向 UI 汇报百分比。
 pub async fn translate_document_content_with_progress<'a>(
     deps: BatchPipelineDeps<'_>,
     content: &str,
@@ -114,7 +90,6 @@ pub async fn translate_document_content_with_progress<'a>(
         });
     }
 
-    // 1. 根据格式解析提取文本块与重构器
     let (chunks, reconstructor) = match format {
         DocumentFormat::Txt => parse_txt(content),
         DocumentFormat::Md => parse_md(content),
@@ -133,12 +108,13 @@ pub async fn translate_document_content_with_progress<'a>(
         });
     }
 
-    // 2. 收集非空待翻译项（纯空白项不送翻译，避免触发输入为空报错）
     let mut translatable_indices = Vec::new();
     let mut reqs = Vec::new();
 
     for (idx, chunk) in chunks.iter().enumerate() {
-        if !chunk.trim().is_empty() {
+        let skip_placeholder =
+            format == DocumentFormat::Md && crate::preserve::is_placeholder_only(chunk);
+        if !chunk.trim().is_empty() && !skip_placeholder {
             translatable_indices.push(idx);
             reqs.push(TranslationRequest {
                 text: chunk.clone(),
@@ -148,28 +124,26 @@ pub async fn translate_document_content_with_progress<'a>(
         }
     }
 
-    let total_chunks = chunks.len() as u32;
+    // 分母口径为「实际送翻译的块数」：独立代码块/公式占位块、空字符串叶子等不送翻译的块不计入，
+    // 否则完成度百分比与「已翻译 N / M 块」在全部成功时仍达不到 100%。
+    let total_chunks = reqs.len() as u32;
     if reqs.is_empty() {
-        // 全部是空白块
         return Ok(DocumentTranslateOutcome {
             translated_content: reconstructor(chunks),
-            total_chunks,
+            total_chunks: 0,
             translated_chunks: 0,
             cache_hits: 0,
             engine: deps.engine.id().to_string(),
         });
     }
 
-    // 3. 按项数与字符总量双上限切批执行
     let ranges = plan_batch_ranges(reqs.iter().map(|r| r.text.as_str()));
     let mut translated_results = Vec::with_capacity(reqs.len());
     let mut total_cache_hits = 0u32;
     let mut successful_chunks = 0u32;
     let mut first_error = None;
-    let total_translatable = reqs.len() as u32;
 
     for (start, end) in ranges {
-        // 批次前置取消检查：若收到主动取消信号，立即中断，避免浪费网络配额与模型调用
         if let Some(ref mut rx) = cancel_rx {
             match rx.try_recv() {
                 Ok(()) => {
@@ -202,15 +176,13 @@ pub async fn translate_document_content_with_progress<'a>(
                 }
                 Err(error) => {
                     first_error.get_or_insert(error);
-                    // 局部失败容错回退为原文
                     translated_results.push(batch_reqs[i].text.clone());
                 }
             }
         }
 
-        // 单批完成，通知外部进度（已翻译块数, 待翻总块数, 缓存命中数）
         if let Some(ref mut cb) = on_progress {
-            cb(successful_chunks, total_translatable, total_cache_hits);
+            cb(successful_chunks, total_chunks, total_cache_hits);
         }
     }
 
@@ -220,7 +192,6 @@ pub async fn translate_document_content_with_progress<'a>(
         }
     }
 
-    // 4. 将翻译结果对齐映射回原始全量块（含空块）
     let mut final_chunks = chunks;
     for (trans_idx, &orig_idx) in translatable_indices.iter().enumerate() {
         if let Some(translated_text) = translated_results.get(trans_idx) {
@@ -228,7 +199,6 @@ pub async fn translate_document_content_with_progress<'a>(
         }
     }
 
-    // 5. 格式重构
     let translated_content = reconstructor(final_chunks);
 
     Ok(DocumentTranslateOutcome {
@@ -394,6 +364,94 @@ Second subtitle line.
     }
 
     #[tokio::test]
+    async fn test_markdown_code_fence_not_counted_in_total_chunks() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let engine = MockEchoEngine;
+
+        let deps = BatchPipelineDeps {
+            engine: &engine,
+            cache: &cache,
+            glossary: &glossary,
+            cache_enabled: true,
+            cache_writer: None,
+        };
+
+        let content = "Paragraph one.\n\n```rust\nfn main() {}\n```\n\nParagraph two.";
+        let outcome = translate_document_content(deps, content, DocumentFormat::Md, "en", "zh-CN")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.total_chunks, 2,
+            "独立代码块不送翻译，不得计入完成度分母"
+        );
+        assert_eq!(outcome.translated_chunks, 2);
+        assert_eq!(
+            outcome.translated_chunks, outcome.total_chunks,
+            "全部可翻译块成功后完成度必须是 100%"
+        );
+        assert!(
+            outcome
+                .translated_content
+                .contains("```rust\nfn main() {}\n```"),
+            "代码块必须原样保留，实际: {}",
+            outcome.translated_content
+        );
+    }
+
+    #[tokio::test]
+    async fn test_json_empty_string_not_counted_in_total_chunks() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let engine = MockEchoEngine;
+
+        let deps = BatchPipelineDeps {
+            engine: &engine,
+            cache: &cache,
+            glossary: &glossary,
+            cache_enabled: true,
+            cache_writer: None,
+        };
+
+        let content = r#"{"title":"Welcome","subtitle":"","note":"Second"}"#;
+        let outcome =
+            translate_document_content(deps, content, DocumentFormat::Json, "en", "zh-CN")
+                .await
+                .unwrap();
+
+        assert_eq!(
+            outcome.total_chunks, 2,
+            "空字符串叶子不送翻译，不得计入完成度分母"
+        );
+        assert_eq!(outcome.translated_chunks, 2);
+        assert_eq!(outcome.translated_chunks, outcome.total_chunks);
+    }
+
+    #[tokio::test]
+    async fn test_document_without_translatable_chunks_reports_zero() {
+        let cache = TranslationCache::in_memory().unwrap();
+        let glossary = Glossary::new();
+        let engine = MockEchoEngine;
+
+        let deps = BatchPipelineDeps {
+            engine: &engine,
+            cache: &cache,
+            glossary: &glossary,
+            cache_enabled: true,
+            cache_writer: None,
+        };
+
+        let content = "```rust\nfn main() {}\n```";
+        let outcome = translate_document_content(deps, content, DocumentFormat::Md, "en", "zh-CN")
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.total_chunks, 0);
+        assert_eq!(outcome.translated_chunks, 0);
+    }
+
+    #[tokio::test]
     async fn test_translate_document_with_cancel_signal() {
         let cache = TranslationCache::in_memory().unwrap();
         let glossary = Glossary::new();
@@ -408,7 +466,6 @@ Second subtitle line.
         };
 
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        // 触发取消信号
         let _ = cancel_tx.send(());
 
         let content = "Line 1\n\nLine 2";

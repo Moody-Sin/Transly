@@ -37,13 +37,6 @@ type CredentialsSectionProps = {
   handleSaveKeys: () => void
 }
 
-/**
- * 设置中心的 API 密钥区块：DeepL / DeepSeek / OpenAI 三组凭据、
- * 自定义端点与模型、连通性测试，以及本地服务预设。
- *
- * 凭据状态仍由 `App` 持有（保存/删除涉及 keyring 与全局提示），
- * 这里只负责表单渲染与交互转发。
- */
 export function CredentialsSection({
   t,
   deeplKey,

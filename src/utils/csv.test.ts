@@ -11,7 +11,6 @@ import {
 } from './csv.ts'
 
 test('术语库 CSV 往返回归：含逗号 / 引号 / 换行的术语必须原样还原', () => {
-  // 这是「导出 → 编辑 → 导入」闭环的最小充分集：任何一种字符被裸切都会毁掉数据
   const rows: GlossaryCsvRow[] = [
     { source: 'LLM', target: '大语言模型', matchCase: true },
     { source: 'Transformer, Encoder', target: '含逗号术语', matchCase: false },

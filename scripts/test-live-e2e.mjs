@@ -10,6 +10,16 @@ const EXTENSION_DIST = path.resolve('extension/dist')
 const USER_DATA_DIR = path.resolve('target/playwright-live-user-data')
 const TEST_TOKEN = '{{SECRET_live_test_token_8899}}'
 
+async function appendGithubSummary(markdown) {
+  const summaryPath = process.env.GITHUB_STEP_SUMMARY
+  if (!summaryPath) return
+  try {
+    await fs.promises.appendFile(summaryPath, `${markdown}\n`, 'utf8')
+  } catch (error) {
+    console.warn(`[Live-E2E] 写入 GitHub Step Summary 失败: ${error.message}`)
+  }
+}
+
 async function checkGoogleConnectivity() {
   return new Promise((resolve) => {
     const req = http.get(
@@ -104,7 +114,6 @@ const LIVE_PAGE_HTML = `<!DOCTYPE html>
 async function testHttpEndpoints(port) {
   console.log('[Live-E2E] 正在验证真实 Rust HTTP 服务鉴权与协议契约...')
 
-  // 1. 测试未授权访问拦截
   const unauthRes = await fetch(`http://127.0.0.1:${port}/translate`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -117,7 +126,6 @@ async function testHttpEndpoints(port) {
   assert.equal(unauthRes.status, 401, '未携带 Bearer Token 的请求必须被 401 拦截')
   console.log('✔ [Live-E2E] 真实 Rust 服务安全鉴权拦截有效 (401 Unauthorized)')
 
-  // 2. 测试真实 Google 引擎与术语库联动
   const authRes = await fetch(`http://127.0.0.1:${port}/translate`, {
     method: 'POST',
     headers: {
@@ -142,9 +150,7 @@ async function testHttpEndpoints(port) {
   const item2Text = data.items[1].text
   console.log(`[Live-E2E] 真实网络翻译返回 项1: "${item1Text}", 项2: "${item2Text}"`)
 
-  // 校验术语库: "pipeline" 在 transly_test_server 中配置了替换为 "流水线"
   assert(item1Text.includes('流水线'), `术语库规则必须生效，实际译文: ${item1Text}`)
-  // 校验项2包含中文
   assert(
     /[\u4e00-\u9fa5]/.test(item2Text),
     `真实 Google 翻译译文必须包含中文字符，实际: ${item2Text}`,
@@ -159,7 +165,18 @@ async function runLiveE2E() {
 
   const hasNet = await checkGoogleConnectivity()
   if (!hasNet) {
-    console.warn('[Live-E2E] ⚠️ 当前主机无法连通 Google 翻译服务，跳过外部网络翻译用例。')
+    const message = '[Live-E2E] 当前主机无法连通 Google 翻译服务，跳过外部网络翻译用例。'
+    console.warn(`::warning::${message}`)
+    await appendGithubSummary(
+      [
+        '## Live E2E',
+        '',
+        '> ⚠️ **SKIPPED**',
+        '',
+        `- ${message}`,
+        '- 本地鉴权、真实引擎与浏览器扩展链路均未执行。',
+      ].join('\n'),
+    )
     return
   }
   console.log('✔ 当前实机网络连通正常，支持真实 Google 翻译 API 跨公网交互')
@@ -173,10 +190,8 @@ async function runLiveE2E() {
   let mockPageServer = null
 
   try {
-    // 验证 HTTP 接口与安全层
     await testHttpEndpoints(targetPort)
 
-    // 启动静态页面服务器承载 LIVE_PAGE_HTML
     mockPageServer = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
       res.end(LIVE_PAGE_HTML)
@@ -185,7 +200,6 @@ async function runLiveE2E() {
     await new Promise((resolve) => mockPageServer.listen(pagePort, '127.0.0.1', resolve))
     console.log(`[Live-E2E] 测试目标网页已就绪: http://127.0.0.1:${pagePort}/`)
 
-    // 启动包含真实扩展的 Chromium
     fs.mkdirSync(USER_DATA_DIR, { recursive: true })
     context = await chromium.launchPersistentContext(USER_DATA_DIR, {
       headless: false,
@@ -203,7 +217,6 @@ async function runLiveE2E() {
       (await context.waitForEvent('serviceworker', { timeout: 10000 }))
     assert(sw, '浏览器扩展 Service Worker 必须正常启动')
 
-    // 注入真实后端端口与令牌
     await sw.evaluate(
       async ({ port, token }) => {
         await chrome.storage.local.set({
@@ -221,7 +234,6 @@ async function runLiveE2E() {
     const page = await context.newPage()
     await page.goto(`http://127.0.0.1:${pagePort}/`, { waitUntil: 'networkidle' })
 
-    // 触发整页真实翻译
     console.log('[Live-E2E] 正在触发整页沉浸式仅译文翻译（真实公网 API）...')
     await sw.evaluate(async () => {
       const tabs = await chrome.tabs.query({ url: '*://127.0.0.1/*' })
@@ -240,7 +252,6 @@ async function runLiveE2E() {
       }
     })
 
-    // 等待真实翻译完成并在 DOM 中呈现中文
     await page.waitForFunction(
       () => {
         const p1 = document.getElementById('live-p1')
@@ -265,7 +276,6 @@ async function runLiveE2E() {
     )
     console.log('✔ [Live-E2E] 浏览器扩展原地 DOM 翻译、真实网络回填与代码免翻保护通过')
 
-    // 触发一键还原
     console.log('[Live-E2E] 正在触发一键还原为原文...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -282,7 +292,6 @@ async function runLiveE2E() {
     })
     console.log('✔ [Live-E2E] 真实网络翻译后一键还原 100% 恢复原文')
 
-    // 触发双语对照模式真实翻译
     console.log('[Live-E2E] 正在触发整页双语对照模式真实翻译...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -305,7 +314,6 @@ async function runLiveE2E() {
     )
     console.log(`✔ [Live-E2E] 真实双语对照翻译生成 ${bilingualNodes.length} 个译文节点并呈现`)
 
-    // 还原双语对照
     console.log('[Live-E2E] 正在触发双语对照一键还原...')
     await sw.evaluate(async () => {
       const [tab] = await chrome.tabs.query({ active: true })
@@ -320,7 +328,6 @@ async function runLiveE2E() {
     assert.equal(remainingBilingual, 0, '双语模式还原后不得残留任何译文节点')
     console.log('✔ [Live-E2E] 双语对照一键还原成功，兄弟节点彻底清理')
 
-    // 触发输入框原地替换真实测试
     console.log('[Live-E2E] 正在测试网页 textarea 输入框真实原地翻译替换...')
     await page.focus('#live-textarea')
     await sw.evaluate(async () => {
@@ -360,6 +367,15 @@ async function runLiveE2E() {
     console.log('\n====================================================')
     console.log('🎉 Transly 全链路实机真实网络端到端验证 100% 通过！')
     console.log('====================================================\n')
+    await appendGithubSummary(
+      [
+        '## Live E2E',
+        '',
+        '> ✅ **PASSED**',
+        '',
+        '- 真实 Google 翻译网络、Rust 服务鉴权与浏览器扩展链路全部通过。',
+      ].join('\n'),
+    )
   } finally {
     if (context) await context.close()
     if (mockPageServer) mockPageServer.close()
@@ -370,7 +386,16 @@ async function runLiveE2E() {
   }
 }
 
-runLiveE2E().catch((err) => {
+runLiveE2E().catch(async (err) => {
   console.error('[Live-E2E] 执行失败:', err)
+  await appendGithubSummary(
+    [
+      '## Live E2E',
+      '',
+      '> ❌ **FAILED**',
+      '',
+      `- 错误：${String(err?.message ?? err).replaceAll('\n', ' ')}`,
+    ].join('\n'),
+  )
   process.exit(1)
 })

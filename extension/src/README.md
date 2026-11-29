@@ -39,9 +39,9 @@ Content Script 与 Service Worker 之间使用以下消息类型（`type` 字段
 | `SHOW_SELECTION_TRANSLATION` | background → selection | 投递待翻译选中文本 + 目标语言 / 引擎，由 selection 侧渲染气泡并发起 `TRANSLATE_BATCH` |
 | `TRANSLATION_STARTED` / `_PROGRESS` / `_FINISHED` / `_PARTIAL_FAILED` / `_FAILED` / `_CANCELLED` / `_RESTORED` | content → background | 任务生命周期广播 |
 
-**终态广播约定**：`TRANSLATION_FINISHED` / `_PARTIAL_FAILED` / `_FAILED` 只由**任务级入口**（首屏翻译、重试、增量批次组）在单组结束后广播一次，不在 `translateEntries` 内部广播。否则动态增量监听会为每个 pending root 各广播一次，导致徽标持续闪烁且进度百分比永不收敛。
+**终态广播约定**：`TRANSLATION_FINISHED` / `_PARTIAL_FAILED` / `_FAILED` 只由**任务级入口**（首屏翻译、重试、增量批次组）在单组结束后广播一次，不得在 `translateEntries` 内部广播。否则动态增量监听会为每个 pending root 各广播一次，导致徽标持续闪烁且进度百分比永不收敛。
 
-**切批约定**：`shared/batchPlan.ts` 的 `planBatchRanges` 按项数与字符总量双上限切批，上限由 `/health` 提供。禁止在 content 侧写死项数（旧实现写死 30，与服务端的字符总量上限量纲不同，导致整批 413）。
+**切批约定**：`shared/batchPlan.ts` 的 `planBatchRanges` 按项数与字符总量双上限切批，上限由 `/health` 提供。content 侧不得写死项数：服务端按字符总量拒绝，两个量纲不一致会导致整批 413。
 
 **划词气泡的选区归属**：右键菜单回调只能拿到 `info.selectionText`，无法拿到选区几何位置，因此锚点坐标由 selection 侧读取 `window.getSelection()` 的 Range 矩形获得；文本同样优先取页面实时选区，仅在取不到时回落到 `selectionText`。滚动/缩放时按「记录时的滚动偏移」回推视口坐标重新定位。
 

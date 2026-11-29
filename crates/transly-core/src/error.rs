@@ -3,10 +3,6 @@ use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// 错误分类。
-///
-/// 分类集合与前端 `ErrorKind` 字面量联合一一对应（经 specta 导出）；
-/// 每个变体都必须有真实构造路径，否则应随构造方一并删除。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorKind {
@@ -24,6 +20,9 @@ pub enum Error {
 
     #[error("网络请求错误: {0}")]
     Network(#[from] reqwest::Error),
+
+    #[error("网络请求错误: {0}")]
+    NetworkMessage(String),
 
     #[error("缓存/数据库错误: {0}")]
     Database(#[from] rusqlite::Error),
@@ -51,8 +50,43 @@ impl Error {
             Error::Database(_) | Error::Serialization(_) | Error::Internal(_) => {
                 ErrorKind::Internal
             }
+            Error::NetworkMessage(_) => ErrorKind::Network,
         }
     }
+
+    pub fn clone_for_batch(&self) -> Self {
+        match self {
+            Error::Input(msg) => Error::Input(msg.clone()),
+            Error::MissingCredentials(msg) => Error::MissingCredentials(msg.clone()),
+            Error::Engine { engine, message } => Error::Engine {
+                engine: engine.clone(),
+                message: message.clone(),
+            },
+            Error::Network(err) => Error::NetworkMessage(err.to_string()),
+            Error::NetworkMessage(msg) => Error::NetworkMessage(msg.clone()),
+            Error::Database(err) => Error::Internal(err.to_string()),
+            Error::Serialization(err) => Error::Internal(err.to_string()),
+            Error::Internal(msg) => Error::Internal(msg.clone()),
+        }
+    }
+}
+
+pub fn extract_http_status(message: &str) -> Option<u16> {
+    if let Some(pos) = message.find("HTTP ") {
+        let digits: String = message[pos + 5..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if let Ok(status) = digits.parse::<u16>() {
+            return Some(status);
+        }
+    }
+    let paren = message.rfind('(')?;
+    let digits: String = message[paren + 1..]
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    digits.parse::<u16>().ok()
 }
 
 #[cfg(test)]
@@ -75,5 +109,14 @@ mod tests {
 
         let err_internal = Error::Internal("unexpected".into());
         assert_eq!(err_internal.kind(), ErrorKind::Internal);
+    }
+
+    #[test]
+    fn test_extract_http_status() {
+        assert_eq!(extract_http_status("上游返回 HTTP 429"), Some(429));
+        assert_eq!(extract_http_status("DeepL API 批量错误 (401)"), Some(401));
+        assert_eq!(extract_http_status("LLM API 响应错误 (503)"), Some(503));
+        assert_eq!(extract_http_status("网络连接超时"), None);
+        assert_eq!(extract_http_status("批量错误"), None);
     }
 }

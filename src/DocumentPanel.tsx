@@ -204,7 +204,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
     }
   }, [file, isTranslating, targetLang, engine, t])
 
-  // 支持 Ctrl+Enter / Cmd+Enter 快捷键触发翻译，Esc 快捷键取消
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -258,7 +257,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
 
   return (
     <div className="flex flex-1 flex-col gap-4 overflow-y-auto">
-      {/* 隐形文件输入 */}
       <input
         ref={fileInputRef}
         type="file"
@@ -271,7 +269,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
         }}
       />
 
-      {/* 拖拽上传区域 */}
       {!file ? (
         <button
           type="button"
@@ -297,7 +294,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
           </span>
         </button>
       ) : (
-        /* 文件信息卡片与翻译操作 */
         <div className="flex flex-col gap-3 p-4 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg shadow-sm">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
@@ -348,7 +344,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
             </div>
           </div>
 
-          {/* 实时翻译进度条 */}
           {isTranslating && (
             <div
               data-testid="document-translating-progress"
@@ -385,7 +380,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
             </div>
           )}
 
-          {/* 完成后的统计 */}
           {outcome && (
             <div className="flex items-center justify-between pt-2 border-t border-slate-100 dark:border-slate-700/60 text-xs text-slate-600 dark:text-slate-300">
               <div className="flex items-center gap-2">
@@ -435,7 +429,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
         </div>
       )}
 
-      {/* 错误警告条 */}
       {errorMsg && (
         <div className="flex items-center gap-2 p-3 text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 rounded-lg">
           <AlertCircle className="h-4 w-4 shrink-0" />
@@ -443,7 +436,6 @@ export default function DocumentPanel({ t, targetLang, engine }: DocumentPanelPr
         </div>
       )}
 
-      {/* 预览区域 */}
       {file && (
         <div className="flex flex-1 flex-col min-h-0 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden shadow-sm">
           <div className="flex items-center justify-between px-3 py-2 border-b border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/80">

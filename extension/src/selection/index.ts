@@ -1,18 +1,3 @@
-/**
- * Transly 划词翻译气泡（按需注入）。
- *
- * 由 Service Worker 在用户点击右键菜单「Transly 翻译选中文本」后注入，
- * 收到 `SHOW_SELECTION_TRANSLATION` 消息或点击划词悬浮图标才渲染气泡。
- * 气泡脚本在用户首次触发划词翻译时按需注入，不常驻注入全部网站；
- * 注入后在当前页面注册 `mouseup` 与 `selectionchange` 仅在本地判定选区并驱动悬浮“译”图标，
- * 绝不主动读取或上传任何非选中文本，与 `PRIVACY_POLICY.md` 保持完全一致。
- *
- * 气泡挂载在 **Shadow DOM** 中：
- * - 宿主页面的 CSS 无法污染气泡（`all: initial` + 封闭式 shadow root）；
- * - 宿主页面脚本拿不到 shadow root（`mode: 'closed'`）；
- * - 宿主节点带 `data-no-translate` 且挂在 `documentElement` 上，
- *   因此整页翻译的 TreeWalker 不会把气泡自身的文案当成待翻译正文。
- */
 import { t } from '../i18n'
 import { countChars } from '../shared/batchPlan'
 import {
@@ -24,7 +9,6 @@ import { normalizeSiteRule } from '../shared/siteRules'
 
 const HOST_ID = 'transly-selection-bubble-host'
 
-/** 服务端 `MAX_ITEM_CHARS` 的兜底值；真实上限优先从 `/health` 读取 */
 const FALLBACK_MAX_ITEM_CHARS = 10_000
 
 interface BatchItemResult {
@@ -127,7 +111,6 @@ const BUBBLE_CSS = `
   }
 `
 
-/** 移除上一枚气泡（含事件监听），避免重复注入时残留多个宿主节点 */
 function disposeBubble() {
   bubbleGeneration += 1
   for (const fn of teardownFns) fn()
@@ -194,8 +177,6 @@ function createBubble(): {
   bubble.append(head, body)
   shadow.append(bubble)
 
-  // 挂在 documentElement 而非 body：整页翻译从 document.body 起遍历，
-  // 从源头避开气泡文案（data-no-translate 是第二道防线）。
   document.documentElement.appendChild(host)
 
   activeHost = host
@@ -203,7 +184,7 @@ function createBubble(): {
 
   closeBtn.addEventListener('click', disposeBubble)
 
-  // 捕获阶段监听：即使宿主页面 stopPropagation 也能收到
+  // 使用捕获阶段以防宿主页面调用 stopPropagation 拦截
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Escape') disposeBubble()
   }
@@ -226,12 +207,6 @@ function createBubble(): {
   return { body, copyBtn, generation: bubbleGeneration }
 }
 
-/**
- * 按锚点（选区）摆放气泡。
- *
- * 锚点记录的是**视口坐标 + 记录时的滚动偏移**：滚动时页面坐标不变，
- * 视口坐标需要按滚动差值回推，否则气泡会跟着页面一起滚走。
- */
 function reposition() {
   if (!activeHost || !anchor || !activeShadow) return
 
@@ -248,9 +223,7 @@ function reposition() {
   const topInViewport = anchor.top - (window.scrollY - anchor.scrollY)
   const anchorHeight = anchor.height || 0
 
-  // 正常朝下放置：位于选区文字下方，避开正在阅读的选区，绝不遮盖选中文本
   let top = topInViewport + anchorHeight + margin
-  // 选区下方放不下时翻到选区上方，上下都放不下则贴住可视区顶部
   if (top + height > vh - margin) {
     const above = topInViewport - margin - height
     top = above >= margin ? above : Math.max(margin, vh - margin - height)
@@ -274,7 +247,7 @@ async function getMaxItemChars(): Promise<number> {
       return res.limits.maxItemChars
     }
   } catch {
-    // 服务端未就绪时退回兜底值，不阻断划词翻译
+    // 后台未响应，使用 FALLBACK_MAX_ITEM_CHARS
   }
   return FALLBACK_MAX_ITEM_CHARS
 }
@@ -294,8 +267,7 @@ async function requestTranslation(
         engine,
       },
       (res) => {
-        // Service Worker 被回收或扩展被重载时回调拿到 undefined，
-        // 不处理会留下永久「翻译中...」的气泡。
+        // Chrome MV3 Service Worker 被回收或扩展重载时 res 为 undefined，须显式结束 Promise
         if (chrome.runtime.lastError || !res) {
           resolve({ ok: false, error: chrome.runtime.lastError?.message || 'no response' })
           return
@@ -306,19 +278,13 @@ async function requestTranslation(
   })
 }
 
-/**
- * 复制译文。
- *
- * 注入发生在右键菜单回调之后，用户手势通常已不在当前帧，
- * `navigator.clipboard.writeText` 可能以 `NotAllowedError` 拒绝；
- * 因此回落到 `execCommand('copy')` 临时文本域方案（两条路径都失败才提示失败）。
- */
+// 右键菜单注入后用户手势可能已失效，navigator.clipboard.writeText 会因 NotAllowedError 拒绝，故回落到 execCommand('copy')
 async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text)
     return true
   } catch {
-    // 回落到 execCommand
+    // 无用户手势或权限受限
   }
 
   const textarea = document.createElement('textarea')
@@ -337,7 +303,6 @@ async function copyText(text: string): Promise<boolean> {
   return ok
 }
 
-/** 从当前视口选区取得锚点；无选区时返回 null */
 function captureSelectionAnchor(): AnchorSnapshot | null {
   const selection = window.getSelection()
   if (!selection || selection.rangeCount === 0) return null
@@ -362,9 +327,7 @@ async function showSelectionTranslation(payload: {
   const text = liveSelection || (payload.text || '').trim()
 
   const { body, copyBtn, generation } = createBubble()
-  // 锚点必须在 createBubble 之后采集：disposeBubble 会把 anchor 清空
   anchor = captureSelectionAnchor() ?? {
-    // 取不到选区矩形（如跨帧选区）时退化为可视区右上角固定位置
     top: 0,
     left: document.documentElement.clientWidth - 380,
     width: 0,
@@ -378,8 +341,6 @@ async function showSelectionTranslation(payload: {
   }
 
   const maxItemChars = await getMaxItemChars()
-  // 必须按码点数比较（与服务端一致）：String.length 是 UTF-16 code unit 数，
-  // emoji/生僻字占 2 个 unit，会把服务端本可正常翻译的长选区误判为超长。
   if (countChars(text) > maxItemChars) {
     setBody(body, t('bubbleTextTooLong'), 'error')
     return
@@ -393,7 +354,6 @@ async function showSelectionTranslation(payload: {
     payload.engine || 'google',
   )
 
-  // 请求在途期间用户可能已关闭气泡（Esc / 点击外部 / 新一次划词）
   if (generation !== bubbleGeneration || !body.isConnected) return
 
   if (!res.ok) {
@@ -524,7 +484,7 @@ async function handleInputReplacement(): Promise<void> {
       return
     }
   } catch {
-    // 忽略异常继续
+    // 读取失败时不应用站点规则
   }
 
   if (activeEl instanceof HTMLInputElement || activeEl instanceof HTMLTextAreaElement) {
@@ -551,7 +511,12 @@ async function handleInputReplacement(): Promise<void> {
       )
       const engine = siteRule.engine || stored.transly_engine || 'google'
 
+      const snapshotValue = activeEl.value
       const resp = await requestTranslation(selInfo.text, targetLang, engine)
+
+      if (!activeEl.isConnected || activeEl.value !== snapshotValue) {
+        return
+      }
 
       if (resp && resp.ok && resp.data) {
         const item = resp.data.items?.[0]
@@ -600,7 +565,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 })
 
-// 选区动态划词悬浮图标逻辑（封闭式 Shadow DOM 隔离）
 let iconHost: HTMLElement | null = null
 
 function removeHoverIcon() {
@@ -611,7 +575,6 @@ function removeHoverIcon() {
 }
 
 document.addEventListener('mouseup', (e) => {
-  // 如果点击发生在气泡内或图标内，不干扰
   if (activeHost && activeHost.contains(e.target as Node)) return
   if (iconHost && iconHost.contains(e.target as Node)) return
 
@@ -627,7 +590,6 @@ document.addEventListener('mouseup', (e) => {
     return
   }
 
-  // 检查是否发生在可编辑区域
   const anchorNode = sel.anchorNode
   if (anchorNode) {
     const parent = anchorNode instanceof Element ? anchorNode : anchorNode.parentElement
@@ -646,7 +608,6 @@ document.addEventListener('mouseup', (e) => {
 
   removeHoverIcon()
 
-  // 视口边界夹取：右边界防止贴边选中文本导致图标超出视口产生横向滚动条
   const maxLeft = window.scrollX + (window.innerWidth || document.documentElement.clientWidth) - 28
   const left = Math.min(window.scrollX + rect.right + 4, maxLeft)
   const top = Math.max(window.scrollY + 4, window.scrollY + rect.top - 20)
@@ -674,7 +635,6 @@ document.addEventListener('mouseup', (e) => {
   btn.style.fontSize = '12px'
   btn.style.fontWeight = 'bold'
   btn.style.userSelect = 'none'
-  // 走 chrome.i18n，避免英文环境下仍显示中文「译」
   btn.textContent = t('selectionHoverIcon')
 
   btn.addEventListener('mousedown', (ev) => {

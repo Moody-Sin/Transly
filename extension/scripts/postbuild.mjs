@@ -8,12 +8,7 @@ if (!fs.existsSync(distDir)) {
   fs.mkdirSync(distDir, { recursive: true })
 }
 
-// 版本号注入。
-//
-// manifest.json 与 package.json 里是硬编码版本，而 CI 发布走的是 git tag。
-// 若原样复制，打 tag v0.3.0 时产出的 zip 内 manifest 仍写着 0.2.1，
-// Chrome Web Store 会因「版本号未递增」直接拒绝上传。
-// 因此优先读取 CI 传入的 TRANSLY_EXT_VERSION，未提供时回退到 package.json。
+// Chrome Web Store 要求上传包的 manifest.version 必须递增，优先使用 CI 传入的 TRANSLY_EXT_VERSION
 const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'))
 const injectedVersion = process.env.TRANSLY_EXT_VERSION?.trim()
 const version = injectedVersion || pkg.version
@@ -30,7 +25,6 @@ fs.writeFileSync(path.join(distDir, 'manifest.json'), `${JSON.stringify(manifest
 
 fs.copyFileSync(path.join(rootDir, 'popup.html'), path.join(distDir, 'popup.html'))
 
-// Chrome 原生 i18n 文案目录必须随产物一起分发
 fs.cpSync(path.join(rootDir, '_locales'), path.join(distDir, '_locales'), { recursive: true })
 
 console.log(

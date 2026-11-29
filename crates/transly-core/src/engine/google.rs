@@ -41,14 +41,13 @@ impl GoogleWebEngine {
             }
         }
 
-        if translated_full.is_empty() {
+        if translated_full.trim().is_empty() {
             return Err(Error::Engine {
                 engine: engine_id.to_string(),
                 message: "解析响应文本为空".to_string(),
             });
         }
 
-        // 检测到的源语言通常位于 json.get(2)
         let detected = json.get(2).and_then(|v| v.as_str()).map(|s| s.to_string());
 
         Ok(TranslationResponse {
@@ -72,8 +71,7 @@ impl GoogleWebEngine {
         let tl = target_lang;
         let encoded_text = urlencoding::encode(text);
 
-        // 优先使用 Chrome 扩展客户端标识（dict-chrome-ex），避免 gtx 标识在公共代理/VPN 节点被 Google 429 拦截；
-        // 若首选客户端非 200，支持备选 gtx 客户端重试
+        // 优先使用 Chrome 扩展客户端标识（dict-chrome-ex），避免 gtx 标识在公共代理/VPN 节点被 Google 429 拦截
         let clients = ["dict-chrome-ex", "gtx"];
         let mut last_err = None;
 
@@ -112,36 +110,19 @@ impl GoogleWebEngine {
     }
 }
 
-/// 单次 GET 请求 `q` 参数编码后的长度上限。
-///
-/// `urlencoding` 会把每个非 ASCII 字节编码为 `%XX`（UTF-8 中文 3 字节 → 9 字符），
-/// 因此仅按“字符数”切块会让中文长段落生成数万字符的超长 URL 并直接请求失败。
+/// GET 请求 `q` 参数 URL 编码后的长度上限（受 Google 端点 URL 长度限制）。
 const MAX_ENCODED_QUERY_CHARS: usize = 4_000;
 
-/// 单个切块的最大字符数（西文按空白边界切分时的上限）
 const MAX_CHUNK_CHARS: usize = 800;
 
-/// 估算片段经 urlencoding 后的长度：ASCII 记 1，其余按最坏情况 9 计
 fn encoded_len(s: &str) -> usize {
     s.chars().map(|c| if c.is_ascii() { 1 } else { 9 }).sum()
 }
 
-/// 是否需要先切块再发请求。
-///
-/// 判定必须与切块上限同量纲（编码后长度），不能按字符数：
-/// 中文 1 字编码后为 9 字符，445~1000 字的中文段落字符数看似不大，
-/// 编码后却已越过 `MAX_ENCODED_QUERY_CHARS`。按字符数判定会放这段文本
-/// 绕过 `chunk_paragraph` 直连，生成超出自身声明上限的 URL。
 fn needs_chunking(text: &str) -> bool {
     encoded_len(text) > MAX_ENCODED_QUERY_CHARS
 }
 
-/// 将单个段落切成可安全放入 GET URL 的片段。
-///
-/// 策略：
-/// 1. 优先按空白边界聚合，避免切断西文单词；
-/// 2. 无空白的长片段（中文长段落、长 URL、Base64 串）按字符窗口硬切；
-/// 3. 双重上限：字符数与编码后长度，取先到者。
 fn chunk_paragraph(paragraph: &str) -> Vec<String> {
     fn flush(chunks: &mut Vec<String>, current: &mut String) {
         let trimmed = current.trim();
@@ -151,7 +132,6 @@ fn chunk_paragraph(paragraph: &str) -> Vec<String> {
         current.clear();
     }
 
-    /// 按字符窗口硬切超长片段（无空白可切时）
     fn hard_split(word: &str, chunks: &mut Vec<String>) {
         let mut buf = String::new();
         let mut buf_chars = 0usize;
@@ -181,7 +161,6 @@ fn chunk_paragraph(paragraph: &str) -> Vec<String> {
         let word_chars = word.chars().count();
         let word_encoded = encoded_len(word);
 
-        // 自身就超限的片段（无空白可切）先落盘当前块，再硬切
         if word_chars > MAX_CHUNK_CHARS || word_encoded > MAX_ENCODED_QUERY_CHARS {
             flush(&mut chunks, &mut current);
             current_chars = 0;
@@ -212,19 +191,6 @@ fn chunk_paragraph(paragraph: &str) -> Vec<String> {
     chunks
 }
 
-/// 判断在同一段落内拼接两个分片译文之间是否需要补一个空格。
-///
-/// 旧实现只看**原文**分片是否以 ASCII 结尾：长中文段落（非 ASCII 结尾）译成英文后，
-/// 两个英文分片会被直接粘连成 `...worldThis...`。译文的分片边界同样是词边界，
-/// 因此判定必须同时看**译文**首尾。
-///
-/// 判定条件（调用方保证 buf 与 next_chunk 均非空、且都不以空白起止）：
-/// 1) 原文分片以 ASCII 结尾，且下一分片译文以 ASCII 开头——原文此处本就有词边界；
-/// 2) 已拼接译文以 ASCII 字母/数字或英文常见标点结尾，且下一分片以 ASCII 字母/数字开头
-///    ——说明译文自身是空白分隔的西文语言，粘连同样需要补空格。
-///
-/// 注意：仅当**存在下一个分片**时才调用。段落末尾不再追加空格，
-/// 避免旧实现在行尾产生的多余空格。
 fn needs_chunk_space(
     prev_translated: &str,
     next_translated: &str,
@@ -233,7 +199,6 @@ fn needs_chunk_space(
     let Some(next_first) = next_translated.chars().next() else {
         return false;
     };
-    // 任一侧已带空白，说明边界已由译文自身处理，不再重复插入
     if next_first.is_whitespace() {
         return false;
     }
@@ -244,19 +209,15 @@ fn needs_chunk_space(
         return false;
     }
 
-    // 条件 1：原文分片以 ASCII 结尾且下一译文以 ASCII 开头
     if prev_source_ascii_tail && next_first.is_ascii() {
         return true;
     }
 
-    // 条件 2：译文自身是空白分隔的西文（前一字符为 ASCII 字母数字或英文常见标点，
-    // 且下一字符为 ASCII 字母数字）
     let prev_is_word_or_punct =
         prev_last.is_ascii_alphanumeric() || matches!(prev_last, '.' | ',' | '!' | '?' | ';' | ':');
     prev_is_word_or_punct && next_first.is_ascii_alphanumeric()
 }
 
-/// 把一个分片译文追加到已拼接缓冲区，按 `needs_chunk_space` 决定是否补空格。
 fn append_translated_chunk(buf: &mut String, next_chunk: &str, prev_source_ascii_tail: bool) {
     if next_chunk.is_empty() {
         return;
@@ -295,8 +256,6 @@ impl TranslateEngine for GoogleWebEngine {
     }
 
     async fn translate(&self, req: &TranslationRequest) -> Result<TranslationResponse> {
-        // 超限文本按段落与字符窗口双重切片，彻底防止超长单行溢出。
-        // 门槛按编码后长度判定，与 chunk_paragraph 内部上限保持同一量纲
         if needs_chunking(&req.text) {
             struct ChunkMeta {
                 ascii_tail: bool,
@@ -330,7 +289,6 @@ impl TranslateEngine for GoogleWebEngine {
                 elements.push(ParagraphElement::Chunks(metas));
             }
 
-            // 受控并发拉取（并发度 4，保序缓冲 buffered），将原本长文本串行累加延迟降为并发延迟
             use futures::stream::{self, StreamExt};
             let futures: Vec<_> = flat_chunk_texts
                 .iter()
@@ -356,9 +314,6 @@ impl TranslateEngine for GoogleWebEngine {
                         full_translated.push('\n');
                     }
                     ParagraphElement::Chunks(metas) => {
-                        // 记录前一分片的**原文**末尾是否为 ASCII，用于判定分片之间是否补空格。
-                        // 段落起点处 full_translated 必以 '\n' 结尾（或为空），
-                        // append_translated_chunk 的空白守卫会自动跳过，不会误插段间空格。
                         let mut prev_source_ascii_tail = false;
                         for meta in metas {
                             if let Some(res) = resp_iter.next() {
@@ -401,7 +356,6 @@ impl TranslateEngine for GoogleWebEngine {
             return vec![self.translate(&requests[0]).await];
         }
 
-        // 使用受控并发（并发度 4）并发执行单项翻译，保持故障隔离且避免串行阻塞过慢
         let chunk_size = 4;
         let mut all_results = Vec::with_capacity(requests.len());
 
@@ -466,7 +420,6 @@ mod tests {
 
     #[test]
     fn test_chunk_paragraph_splits_cjk_without_whitespace() {
-        // 无空格中文长段落：按字符窗口硬切，且必须遵守编码长度上限
         let text = "中".repeat(2_000);
         let chunks = chunk_paragraph(&text);
         assert!(
@@ -483,8 +436,6 @@ mod tests {
 
     #[test]
     fn test_needs_chunking_uses_encoded_length_not_char_count() {
-        // 回归：门槛曾按字符数判定（>1000），导致 445~1000 字的中文段落
-        // 绕过 chunk_paragraph 直连，编码后长度（445×9=4005）已越过自身上限。
         let cjk_500 = "中".repeat(500);
         assert!(
             cjk_500.chars().count() < 1000,
@@ -496,19 +447,16 @@ mod tests {
         );
         assert!(needs_chunking(&cjk_500), "超限中文段落必须进切块分支");
 
-        // 边界：恰好等于上限不进切块，多一个非 ASCII 字符即进
         let ascii_at_limit = "a".repeat(MAX_ENCODED_QUERY_CHARS);
         assert!(!needs_chunking(&ascii_at_limit));
         assert!(needs_chunking(&format!("{ascii_at_limit}中")));
 
-        // 短文本与西文长文不受影响
         assert!(!needs_chunking("hello 世界"));
         assert!(needs_chunking(&"a".repeat(MAX_ENCODED_QUERY_CHARS + 1)));
     }
 
     #[test]
     fn test_every_chunk_respects_encoded_limit_for_former_blind_spot() {
-        // 旧盲区文本经 chunk_paragraph 后，每块都必须落在编码长度上限内
         let text = "中".repeat(500);
         let chunks = chunk_paragraph(&text);
         assert!(chunks.len() > 1, "500 字中文必须切成多块");
@@ -537,7 +485,6 @@ mod tests {
 
     #[test]
     fn test_chunk_paragraph_hard_splits_long_single_token() {
-        // 长 URL / Base64 串这类无空白片段同样不得生成超长 URL
         let token = "x".repeat(2_500);
         let chunks = chunk_paragraph(&token);
         assert!(chunks.len() >= 4);
@@ -552,6 +499,14 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_gtx_response_rejects_whitespace_only_translation() {
+        let whitespace: Value = serde_json::json!([[["   ", "source", null, null, 1]], null, "en"]);
+
+        let err = GoogleWebEngine::parse_gtx_response(&whitespace, "google_web").unwrap_err();
+        assert!(err.to_string().contains("解析响应文本为空"));
+    }
+
+    #[test]
     fn test_parse_gtx_response_empty_or_malformed() {
         let empty_sentences: Value = serde_json::json!([[], null, "en"]);
         let err = GoogleWebEngine::parse_gtx_response(&empty_sentences, "google_web").unwrap_err();
@@ -562,74 +517,55 @@ mod tests {
         assert!(err2.to_string().contains("解析响应文本为空"));
     }
 
-    /// 回归：旧实现只看**原文**分片是否以 ASCII 结尾。长中文段落（非 ASCII 结尾）
-    /// 译成英文后，两个英文分片会被直接粘连成 `...worldThis...`，整段译文不可读。
     #[test]
     fn test_needs_chunk_space_for_cjk_source_translated_to_english() {
-        // 中文原文分片以非 ASCII 结尾（ascii_tail = false），但译文是英文句子。
-        // 译文自身是空白分隔的西文，必须补空格。
         assert!(
             needs_chunk_space("Hello world", "This is the next part.", false),
             "中文原文译成英文时，两个英文分片之间必须补空格"
         );
 
-        // 与 append_translated_chunk 的端到端拼接结果
         let mut buf = String::new();
         append_translated_chunk(&mut buf, "Hello world", false);
         append_translated_chunk(&mut buf, "This is the next part.", false);
         assert_eq!(buf, "Hello world This is the next part.");
         assert!(!buf.contains("worldThis"), "英文分片绝不允许粘连：{buf}");
 
-        // 原文分片以 ASCII 结尾且译文以 ASCII 开头（原文本身有词边界）同样补空格
         assert!(needs_chunk_space("Hello", "world", true));
     }
 
-    /// 反向：英文原文译成中文时，中文字符之间**不得**被塞入多余空格。
     #[test]
     fn test_append_translated_chunk_does_not_pad_chinese_output() {
         let mut buf = String::new();
-        // 英文原文分片（ascii_tail = true），译文为中文
         append_translated_chunk(&mut buf, "你好", true);
         append_translated_chunk(&mut buf, "世界", true);
         assert_eq!(buf, "你好世界", "中文译文之间不得插入空格：{buf}");
 
-        // 直接验证判定函数：中文首尾均不满足西文空白分隔条件
         assert!(!needs_chunk_space("你好", "世界", true));
         assert!(!needs_chunk_space("你好", "世界", false));
 
-        // 中文译文以中文标点结尾时同样不补空格
         assert!(!needs_chunk_space("你好，", "世界。", true));
     }
 
-    /// 边界：任一侧已带空白或为空时，不得重复插入空格。
     #[test]
     fn test_needs_chunk_space_respects_existing_whitespace_and_empty() {
-        // 译文自身已以空白分隔
         assert!(!needs_chunk_space("Hello ", "world", true));
         assert!(!needs_chunk_space("Hello", " world", true));
         assert!(!needs_chunk_space("Hello", "\nworld", true));
-        // 空分片
         assert!(!needs_chunk_space("Hello", "", true));
         assert!(!needs_chunk_space("", "world", true));
-        // 缓冲区为空白（如段落起始的换行）时不得插入空格
         assert!(!needs_chunk_space("\n", "world", false));
 
-        // 空分片被 append 直接忽略
         let mut buf = String::from("Hello");
         append_translated_chunk(&mut buf, "", true);
         assert_eq!(buf, "Hello");
 
-        // 段落起始：缓冲区以 '\n' 结尾时，第一个分片必须原样追加，不得前置空格
         let mut para = String::from("上一段\n");
         append_translated_chunk(&mut para, "First chunk", false);
         assert_eq!(para, "上一段\nFirst chunk");
     }
 
-    /// 回归：旧实现会在段落**最后一个分片**之后、'\n' 之前推入一个空格，
-    /// 造成行尾多余空格。新逻辑只在存在下一个分片时判定，行尾不再补空格。
     #[test]
     fn test_append_translated_chunk_leaves_no_trailing_space_at_paragraph_end() {
-        // 模拟段落只有一个分片且原文以 ASCII 结尾（旧实现会补 ' ' 再补 '\n'）
         let mut full = String::new();
         append_translated_chunk(&mut full, "Only chunk", true);
         full.push('\n');

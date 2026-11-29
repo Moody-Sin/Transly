@@ -10,14 +10,8 @@ pub mod secrets;
 pub mod server;
 pub mod storage;
 
-/// 生成 tauri-specta 强类型绑定并写入仓库内的 `src/bindings.ts`。
-///
-/// 路径基准必须是 `CARGO_MANIFEST_DIR`（即 `src-tauri/`），不能用相对路径：
-/// 相对路径会被按**进程 cwd** 解析，从仓库根执行 `cargo test` / `cargo run` 时
-/// 会在仓库外凭空生成文件。
-///
-/// 本函数是导出绑定的**唯一实现**，`main.rs` 与 `bin/export_bindings.rs` 共用，
-/// 避免两处各写一遍路径而基准不一致。
+/// 以 `CARGO_MANIFEST_DIR` 为基准，避免从仓库根执行 `cargo test` / `cargo run` 时
+/// 按进程 cwd 解析到错误路径。
 pub fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
     let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/bindings.ts");
     app_command_builder!().export(specta_typescript::Typescript::default(), &output)?;
@@ -26,15 +20,7 @@ pub fn export_bindings() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// 纠正 specta 生成 runtime 里唯一一处 `any`。
-///
-/// 模板生成的 `typedError` 写成 `error: e as any`：这让 `status === "error"`
-/// 分支下的 `error` 变成 `any`，把前后端共享的错误分类契约（`ErrorKind` 等）
-/// 在本该最严格的地方整片糊掉。替换为 `as E` 后类型回到调用方声明的错误类型，
-/// 且语义等价（`unknown` 断言到泛型参数）。
-///
-/// 必须在**生成后**改：`src/bindings.ts` 是产物，手改会被下次生成覆盖，
-/// 而 CI 用 `git diff --exit-code src/bindings.ts` 校验同步。
+/// `tauri-specta` 生成的 `typedError` 模板将 `error` 断言为 `any`，替换为 `E` 以保留强类型错误契约。
 fn normalize_generated_bindings(path: &std::path::Path) -> std::io::Result<()> {
     let source = std::fs::read_to_string(path)?;
     let patched = source.replace("error: e as any", "error: e as E");
@@ -85,6 +71,7 @@ macro_rules! app_command_builder {
             $crate::commands::history::set_clipboard_monitor,
             $crate::commands::history::get_clipboard_monitor,
             $crate::commands::runtime::get_server_status,
+            $crate::commands::runtime::get_pairing_ttl_seconds,
             $crate::commands::shortcuts::get_shortcut_status,
             $crate::commands::settings::get_preferred_replace_engine,
             $crate::commands::settings::save_preferred_replace_engine,

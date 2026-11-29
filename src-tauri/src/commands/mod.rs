@@ -9,8 +9,6 @@ use transly_core::{
 
 pub mod translation;
 
-// 翻译命令迁至 `commands::translation`，此处重导出以保持既有引用路径与
-// `app_command_builder!` 之外的调用点稳定。
 pub use translation::{
     cancel_stream_task, translate, translate_stream, StreamChunkPayload, StreamTaskRegistry,
     TranslateErrorDto, TranslateOutcomeDto, TranslationDependencies,
@@ -33,8 +31,6 @@ pub mod updater;
 
 pub use document::{translate_document, DocumentTranslateOutcomeDto};
 
-// 划词/浮窗相关符号平移至 `commands::selection`，此处重导出：
-// `app_command_builder!` 与 `main.rs` 的既有引用路径保持不变，避免连带改动。
 pub use selection::{
     place_float_near_cursor, trigger_selection_replacement, trigger_selection_translation,
     ReplacementFailedPayload, SelectionContext, DEFAULT_REPLACE_SHORTCUT, DEFAULT_SHORTCUT,

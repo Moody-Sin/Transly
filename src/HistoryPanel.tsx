@@ -26,7 +26,6 @@ interface Props {
   onSelectEntry?: (entry: CacheEntry) => void
 }
 
-/** 关键词高亮展示辅助组件 */
 function HighlightMatch({ text, keyword }: { text: string; keyword: string }) {
   const kw = keyword.trim()
   if (!kw) return <>{text}</>
@@ -55,10 +54,6 @@ function HighlightMatch({ text, keyword }: { text: string; keyword: string }) {
   }
 }
 
-/**
- * 翻译历史面板：把已存在的 `translation_cache` 表变为用户可见的「最近翻译」。
- * 支持关键词搜索过滤、CSV/JSON 一键导出、发音朗读。
- */
 export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
   const [entries, setEntries] = useState<CacheEntry[]>([])
   const [loading, setLoading] = useState(false)
@@ -81,8 +76,7 @@ export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
           ? await commands.searchTranslationHistory(keyword.trim(), PAGE_SIZE, offset)
           : await commands.getTranslationHistory(PAGE_SIZE, offset)
 
-        // 代际闸门：clearTimeout 挡不住在途 IPC。快速输入时后发先至会让搜索框与列表对不上，
-        // 分页更会把旧关键词的结果追加进新结果集。迟到的一代一律丢弃。
+        // clearTimeout 无法取消在途 IPC，丢弃乱序返回的旧结果
         if (applyIfCurrent(gen, genRef.current, true) !== true) return
 
         if (res.status === 'ok') {
@@ -95,7 +89,6 @@ export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
         if (applyIfCurrent(gen, genRef.current, true) !== true) return
         setError(e instanceof Error && e.message ? e.message : t.history.loadFailed)
       } finally {
-        // loading 也归本代所有：旧代收尾不得熄灭新代的加载态
         if (applyIfCurrent(gen, genRef.current, true) === true) setLoading(false)
       }
     },
@@ -109,11 +102,9 @@ export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
     return () => clearTimeout(timer)
   }, [load, searchKeyword])
 
-  // 复制/导出提示的定时器句柄：卸载时必须清理，否则组件销毁后仍会 setState
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const exportTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // 卸载时作废全部在途代际，并清掉提示与确认定时器
   useEffect(
     () => () => {
       genRef.current += 1
@@ -136,7 +127,6 @@ export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
         }, 1500)
       })
       .catch((e: unknown) => {
-        // 剪贴板写入失败时不得显示「已复制」
         setError(e instanceof Error && e.message ? e.message : t.history.copyFailed)
       })
   }
@@ -194,7 +184,6 @@ export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
         setError(`${t.history.exportFailed}: ${res.error}`)
       }
     } catch {
-      // 浏览器端纯网页或桩环境兜底回退客户端直接下载
       try {
         if (format === 'json') {
           const blob = new Blob([JSON.stringify(entries, null, 2)], { type: 'application/json' })
@@ -275,7 +264,6 @@ export default function HistoryPanel({ t, locale, onSelectEntry }: Props) {
           </div>
         </div>
 
-        {/* 历史搜索过滤栏 */}
         <div className="relative flex items-center">
           <Search className="absolute left-2.5 h-3.5 w-3.5 text-slate-400" />
           <input

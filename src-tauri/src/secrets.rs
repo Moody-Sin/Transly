@@ -3,7 +3,6 @@ use rand::RngCore;
 
 const SERVICE_NAME: &str = "com.transly.app";
 
-/// 生成 32 字节 (256-bit) 密码学安全随机令牌（纯函数，便于无副作用测试）
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut bytes);
@@ -67,11 +66,7 @@ mod tests {
         assert_ne!(token, generate_token(), "连续生成不得重复（OsRng 熵源）");
     }
 
-    /// 真实系统凭据库往返测试。
-    ///
-    /// 默认不执行：它会在开发者与 CI 机器的 Windows Credential Manager /
-    /// macOS Keychain 中真实创建条目，污染宿主环境并引入平台 flakiness。
-    /// 需显式设 `TRANSLY_KEYRING_TEST=1` 才运行。
+    /// 需显式设置 TRANSLY_KEYRING_TEST=1 才运行，避免污染真实系统凭据库。
     #[test]
     fn test_secret_persistence_roundtrip() {
         if std::env::var("TRANSLY_KEYRING_TEST").as_deref() != Ok("1") {

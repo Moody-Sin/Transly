@@ -1,10 +1,9 @@
-//! 凭据、LLM 配置、语言偏好与代理设置。
-
 use super::*;
 
-fn validate_engine_name(engine: &str) -> Result<(), String> {
-    match engine.to_lowercase().as_str() {
-        "deepl" | "openai" | "deepseek" => Ok(()),
+fn validate_engine_name(engine: &str) -> Result<String, String> {
+    let clean = engine.trim().to_lowercase();
+    match clean.as_str() {
+        "deepl" | "openai" | "deepseek" => Ok(clean),
         other => Err(format!("不支持或未知的引擎凭据配置: {other}")),
     }
 }
@@ -35,9 +34,7 @@ pub async fn save_llm_config(
     let url_val = base_url.unwrap_or_default().trim().to_string();
     let model_val = model.unwrap_or_default().trim().to_string();
 
-    // 端点校验：密钥会被明文发往该地址，因此必须限定协议。
-    // 允许任意 `http://` 意味着 API Key 可能以明文过网；
-    // 唯一的例外是本地回环（Ollama / vLLM 等本机部署，不出网卡）。
+    // 安全不变性：API Key 随请求发送，禁止非本地回环的明文 http:// 端点。
     if !url_val.is_empty() {
         let is_loopback = transly_core::OpenAIEngine::is_local_endpoint(&url_val);
         if !url_val.starts_with("https://") && !is_loopback {
@@ -251,14 +248,13 @@ pub async fn save_api_key(
     key: String,
     pool: tauri::State<'_, Arc<EnginePool>>,
 ) -> Result<(), String> {
-    validate_engine_name(&engine)?;
+    let engine = validate_engine_name(&engine)?;
     if key.trim().is_empty() {
         return Err("API 密钥不能为空".to_string());
     }
     if key.len() > 512 {
         return Err("API 密钥长度超出限制".to_string());
     }
-    // keyring 写入为同步阻塞 I/O，禁止占用主线程
     let key_owned = key.trim().to_string();
     let engine_owned = engine.clone();
     tokio::task::spawn_blocking(move || crate::secrets::set_secret(&engine_owned, &key_owned))
@@ -273,9 +269,9 @@ pub async fn save_api_key(
 #[specta::specta]
 pub async fn is_api_key_configured(engine: String, app: tauri::AppHandle) -> bool {
     use tauri::Manager;
-    if validate_engine_name(&engine).is_err() {
+    let Ok(engine) = validate_engine_name(&engine) else {
         return false;
-    }
+    };
     let cache_opt = app
         .try_state::<Arc<TranslationCache>>()
         .map(|c| c.inner().clone());
@@ -306,8 +302,7 @@ pub async fn delete_api_key(
     engine: String,
     pool: tauri::State<'_, Arc<EnginePool>>,
 ) -> Result<(), String> {
-    validate_engine_name(&engine)?;
-    // keyring 删除为同步阻塞 I/O，禁止占用主线程
+    let engine = validate_engine_name(&engine)?;
     let engine_owned = engine.clone();
     tokio::task::spawn_blocking(move || crate::secrets::delete_secret(&engine_owned))
         .await

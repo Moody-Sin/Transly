@@ -8,7 +8,6 @@ if (!msgFile) {
 const content = fs.readFileSync(msgFile, 'utf8')
 const firstLine = content.trim().split('\n')[0]?.trim() || ''
 
-// 允许合并分支等默认提交说明
 if (
   firstLine.startsWith('Merge branch ') ||
   firstLine.startsWith('Merge remote-tracking branch ')

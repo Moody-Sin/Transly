@@ -1,5 +1,3 @@
-//! 文档翻译 Tauri 命令封装
-
 use std::sync::Arc;
 use tauri::Emitter;
 use transly_core::document::{
@@ -10,7 +8,8 @@ use transly_core::Error;
 
 use super::{StreamTaskRegistry, TranslateErrorDto, TranslationDependencies};
 
-/// 文档翻译执行结果 DTO
+pub const MAX_DOCUMENT_CONTENT_CHARS: usize = 1_000_000;
+
 #[derive(serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct DocumentTranslateOutcomeDto {
     pub translated_content: String,
@@ -20,7 +19,6 @@ pub struct DocumentTranslateOutcomeDto {
     pub engine: String,
 }
 
-/// 文档翻译实时进度广播载荷
 #[derive(Clone, serde::Serialize, serde::Deserialize, specta::Type)]
 pub struct DocumentProgressPayload {
     pub task_id: u32,
@@ -42,6 +40,11 @@ pub async fn translate_document(
     window: tauri::Window,
     deps: tauri::State<'_, Arc<TranslationDependencies>>,
 ) -> Result<DocumentTranslateOutcomeDto, TranslateErrorDto> {
+    if content.chars().count() > MAX_DOCUMENT_CONTENT_CHARS {
+        return Err(TranslateErrorDto::from_error(&Error::Input(
+            "文档内容超过长度上限".to_string(),
+        )));
+    }
     let sl = source_lang.unwrap_or_else(|| "auto".to_string());
 
     transly_core::validate_language_pair(&sl, &target_lang)
@@ -55,23 +58,8 @@ pub async fn translate_document(
         }
     }
 
-    // 注册任务取消信号，支持中途主动打断
     let registry_key = ("document", window.label().to_string(), task_id);
-    let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-    if let Ok(mut map) = deps.stream_registry.0.lock() {
-        map.insert(registry_key.clone(), cancel_tx);
-    }
-
-    // RAII 任务退出守卫，确保异常或正常完成均清理取消句柄
-    struct Cleaner(Arc<StreamTaskRegistry>, (&'static str, String, u32));
-    impl Drop for Cleaner {
-        fn drop(&mut self) {
-            if let Ok(mut map) = self.0 .0.lock() {
-                map.remove(&self.1);
-            }
-        }
-    }
-    let _cleaner = Cleaner(deps.stream_registry.clone(), registry_key);
+    let (cancel_rx, _cleaner) = deps.stream_registry.register(registry_key);
 
     let win_clone = window.clone();
     let on_progress: DocumentProgressCallback = Box::new(move |done, total, hits| {
@@ -87,9 +75,16 @@ pub async fn translate_document(
         );
     });
 
+    let cancel_signal = async move {
+        match cancel_rx.await {
+            Ok(()) => {}
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+
     let outcome = tokio::select! {
         biased;
-        _ = &mut cancel_rx => {
+        _ = cancel_signal => {
             return Err(TranslateErrorDto::from_error(&Error::Internal(
                 "文档翻译任务已被主动取消".to_string(),
             )));
@@ -130,7 +125,6 @@ pub async fn translate_document(
     })
 }
 
-/// 主动取消在途文档翻译任务
 #[tauri::command]
 #[specta::specta]
 pub async fn cancel_document_task(
@@ -138,10 +132,6 @@ pub async fn cancel_document_task(
     window: tauri::Window,
     registry: tauri::State<'_, Arc<StreamTaskRegistry>>,
 ) -> Result<(), String> {
-    if let Ok(mut map) = registry.0.lock() {
-        if let Some(tx) = map.remove(&("document", window.label().to_string(), task_id)) {
-            let _ = tx.send(());
-        }
-    }
+    registry.cancel(&("document", window.label().to_string(), task_id));
     Ok(())
 }

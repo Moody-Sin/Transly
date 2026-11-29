@@ -40,7 +40,7 @@ impl DeepLEngine {
         proxy_url: Option<&str>,
         no_proxy: bool,
     ) -> Self {
-        let key = api_key.into();
+        let key = api_key.into().trim().to_string();
         let is_pro = !key.ends_with(":fx");
         Self {
             client: super::build_timed_client_with_proxy(
@@ -68,7 +68,7 @@ impl DeepLEngine {
     }
 
     fn normalize_target_lang(lang: &str) -> Option<&'static str> {
-        Some(match lang.to_lowercase().as_str() {
+        Some(match lang.trim().to_lowercase().as_str() {
             "zh" | "zh-cn" | "zh-hans" => "ZH",
             "zh-tw" | "zh-hant" => "ZH-HANT",
             "en" | "en-us" => "EN-US",
@@ -88,14 +88,12 @@ impl DeepLEngine {
             "sv" => "SV",
             "tr" => "TR",
             "uk" => "UK",
-            // DeepL 不支持该目标语言。绝不可静默回落为中文：那会让用户拿到
-            // 一份「声称是越南语、实则是中文」的译文且毫无提示。
-            // 返回 None 由调用方转成明确错误。
             _ => return None,
         })
     }
 
     fn normalize_source_lang(lang: &str) -> Option<&'static str> {
+        let lang = lang.trim();
         if lang.is_empty() || lang == "auto" {
             None
         } else {
@@ -136,8 +134,6 @@ impl TranslateEngine for DeepLEngine {
         super::EngineCapabilities {
             id: self.id().to_string(),
             name: self.name().to_string(),
-            // 与本地服务入口上限同源：服务端只接受 MAX_BATCH_ITEMS 项，
-            // 此处声明更大值只会让分片逻辑成为永不执行的四路。
             max_batch_size: crate::MAX_BATCH_ITEMS,
             supports_batch: true,
             requires_api_key: true,
@@ -172,7 +168,6 @@ impl TranslateEngine for DeepLEngine {
         if !resp.status().is_success() {
             let status = resp.status();
             let err_body = resp.text().await.unwrap_or_default();
-            // 同 OpenAI 引擎：上游错误体可能回显鉴权信息，一律不外传
             eprintln!(
                 "[Engine Error] {} 返回 {status}，响应体 {} 字节（内容不记录）",
                 self.id(),
@@ -210,7 +205,6 @@ impl TranslateEngine for DeepLEngine {
             return Err(Error::MissingCredentials("DeepL API Key 不能为空".into()));
         }
 
-        // 检查是否所有请求拥有相同的源语言与目标语言
         let first_target = &requests[0].target_lang;
         let first_source = &requests[0].source_lang;
         let is_homogeneous = requests
@@ -218,7 +212,6 @@ impl TranslateEngine for DeepLEngine {
             .all(|r| &r.target_lang == first_target && &r.source_lang == first_source);
 
         if !is_homogeneous {
-            // 若混合不同语言对，安全降级为逐项翻译
             let mut results = Vec::with_capacity(requests.len());
             for r in requests {
                 results.push(self.translate(r).await?);
@@ -230,7 +223,6 @@ impl TranslateEngine for DeepLEngine {
             .ok_or_else(|| Error::Input(format!("DeepL 不支持目标语言：{first_target}")))?;
         let source_lang = Self::normalize_source_lang(first_source);
 
-        // 使用 plan_batch_ranges 实现项数与字符总量双重切片，彻底防止超长文本或多大段落触碰 DeepL 413 载荷上限
         let texts_ref: Vec<&str> = requests.iter().map(|r| r.text.as_str()).collect();
         let ranges = super::plan_batch_ranges(&texts_ref);
         let mut all_responses = Vec::with_capacity(requests.len());
@@ -297,6 +289,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_deepl_language_normalization_trims_input() {
+        assert_eq!(DeepLEngine::normalize_target_lang("  zh-CN  "), Some("ZH"));
+        assert_eq!(DeepLEngine::normalize_source_lang("  en-US  "), Some("EN"));
+    }
+
+    #[test]
     fn test_deepl_language_normalization() {
         assert_eq!(DeepLEngine::normalize_target_lang("zh-CN"), Some("ZH"));
         assert_eq!(DeepLEngine::normalize_target_lang("zh-TW"), Some("ZH-HANT"));
@@ -306,7 +304,6 @@ mod tests {
         );
         assert_eq!(DeepLEngine::normalize_target_lang("pt"), Some("PT-PT"));
         assert_eq!(DeepLEngine::normalize_target_lang("pt-BR"), Some("PT-BR"));
-        // DeepL 不支持的目标语言必须返回 None 而非静默回落中文
         assert_eq!(DeepLEngine::normalize_target_lang("vi"), None);
         assert_eq!(DeepLEngine::normalize_target_lang("id"), None);
 
@@ -333,7 +330,6 @@ mod tests {
         let engine = DeepLEngine::new("test");
         let caps = engine.capabilities();
         assert_eq!(caps.id, "deepl");
-        // 必须与服务端入口上限同源，否则声明的批量能力大于服务端实际放行的项数
         assert_eq!(caps.max_batch_size, crate::MAX_BATCH_ITEMS);
         assert!(caps.supports_batch);
         assert!(caps.requires_api_key);

@@ -1,7 +1,3 @@
-//! 全离线混合翻译引擎（内置词库 + 本地模型扩展）
-//!
-//! 在完全断网或无外部网络服务时，提供毫秒级、高确定性的本地双向翻译保障。
-
 pub mod lexicon;
 pub mod model;
 
@@ -14,7 +10,6 @@ use std::path::PathBuf;
 use super::{EngineCapabilities, TranslateEngine, TranslationRequest, TranslationResponse};
 use crate::{detector::detect_language, Result};
 
-/// 全离线轻量嵌入式翻译引擎
 pub struct OfflineEngine {
     engine_id: String,
     models_dir: Option<PathBuf>,
@@ -41,7 +36,6 @@ impl OfflineEngine {
         }
     }
 
-    /// 查询当前离线引擎状态与模型配置
     pub fn get_status(&self) -> OfflineEngineStatusDto {
         let (has_local_model, local_model_name) = self
             .models_dir
@@ -88,7 +82,6 @@ impl TranslateEngine for OfflineEngine {
         let target_clean = req.target_lang.trim().to_lowercase();
         let source_clean = req.source_lang.trim().to_lowercase();
 
-        // 若源语言与目标语言相同，直接原样输出
         if !source_clean.is_empty()
             && source_clean != "auto"
             && (source_clean == target_clean
@@ -102,14 +95,15 @@ impl TranslateEngine for OfflineEngine {
             });
         }
 
-        // 依据目标语言执行混合词库与短语对转
         let text = if target_clean.starts_with("zh") {
             translate_en_to_zh(&req.text)
         } else if target_clean.starts_with("en") {
             translate_zh_to_en(&req.text)
         } else {
-            // 其余语种先走英汉双向转换或原样保留
-            req.text.clone()
+            return Err(crate::Error::Input(format!(
+                "离线引擎不支持目标语言 {}（仅支持中英互译）",
+                req.target_lang
+            )));
         };
 
         Ok(TranslationResponse {
@@ -157,6 +151,18 @@ mod tests {
         assert!(res.text.contains("你好"));
         assert!(res.text.contains("人工智能"));
         assert!(res.text.contains("开源"));
+    }
+
+    #[tokio::test]
+    async fn test_offline_engine_rejects_unsupported_target_language() {
+        let engine = OfflineEngine::new();
+        let req = TranslationRequest {
+            text: "Hello".into(),
+            source_lang: "en".into(),
+            target_lang: "ja".into(),
+        };
+        let err = engine.translate(&req).await.unwrap_err();
+        assert!(matches!(err, crate::Error::Input(message) if message.contains("不支持")));
     }
 
     #[tokio::test]

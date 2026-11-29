@@ -6,14 +6,20 @@ on:
   pull_request:
     branches: [main, dev]
 
+permissions:
+  contents: read
+
 jobs:
   rust-checks:
     name: Rust 校验与测试 (Linux)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy, llvm-tools-preview
       - name: Rust 依赖与系统库准备
         run: |
@@ -34,7 +40,9 @@ jobs:
       - name: 测试套件
         run: cargo test --workspace
       - name: 安装覆盖率工具
-        uses: taiki-e/install-action@cargo-llvm-cov
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-llvm-cov
       - name: 核心覆盖率门禁 (transly-core >= 70%)
         run: cargo llvm-cov --package transly-core --fail-under-lines 70 --summary-only
 
@@ -42,9 +50,12 @@ jobs:
     name: Rust 校验与测试 (Windows 原生)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: 格式校验
         run: cargo fmt --all --check
@@ -59,9 +70,12 @@ jobs:
     name: Rust 校验与测试 (macOS 原生)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
           components: rustfmt, clippy
       - name: 格式校验
         run: cargo fmt --all --check
@@ -74,12 +88,16 @@ jobs:
     name: 前端与插件编译检查
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: pnpm/action-setup@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          version: 9
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
+        with:
+          toolchain: stable
+      - uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+        with:
+          version: 11.0.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: 'pnpm'
@@ -95,6 +113,8 @@ jobs:
           # frontend-checks 会完整编译 src-tauri 以生成 bindings，漏改即红。
       - name: 安装前端依赖
         run: pnpm install --frozen-lockfile
+      - name: 依赖漏洞审计 (high 阻断)
+        run: pnpm audit --audit-level=high
       - name: 校验 Specta 类型绑定同步
         run: |
           pnpm run generate:bindings
@@ -109,6 +129,10 @@ jobs:
         run: pnpm run test:task
       - name: 浏览器插件构建校验
         run: pnpm --filter transly-extension run build
+      - name: 浏览器插件 Firefox 产物校验
+        run: |
+          pnpm --filter transly-extension run build:firefox
+          node scripts/test-firefox-package.mjs
       - name: 安装 Playwright 无头浏览器
         run: pnpm exec playwright install --with-deps chromium
       - name: 运行桌面端 UI 全交互 E2E 测试
@@ -124,7 +148,9 @@ jobs:
     name: 仓库卫生检查（构建产物 / 大文件）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       # PROJECT_RULES 的 CI 清单要求「禁止提交文件检查（大文件、node_modules）」，
       # 此前只有文档声明而无任何自动化守护。
       - name: 禁止跟踪构建产物与依赖目录
@@ -158,10 +184,11 @@ jobs:
       contents: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Gitleaks 密钥检测
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2.3.9
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

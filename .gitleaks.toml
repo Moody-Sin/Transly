@@ -3,8 +3,18 @@ title = "Gitleaks Configuration for Transly"
 [extend]
 useDefault = true
 
-[[allowlists]]
-description = "Chrome Extension public manifest key (RSA-2048 SPKI DER Base64 for deterministic extension ID, not a secret)"
-paths = [
-  '''^extension/manifest\.json$'''
-]
+# 仅豁免 Chrome 扩展用于固定 ID 的 RSA 公钥（SPKI DER Base64），
+# 且必须整行精确匹配 manifest.json 的 "key" 字段，不能放行该文件其他内容。
+[[rules]]
+id = "generic-api-key"
+
+  [[rules.allowlists]]
+  description = "Chrome Extension public manifest key only (not a secret)"
+  condition = "AND"
+  paths = [
+    '''(^|[/\\])extension[/\\]manifest\.json$'''
+  ]
+  regexTarget = "line"
+  regexes = [
+    '''^\s*"key"\s*:\s*"[A-Za-z0-9+/]{300,}={0,2}"\s*,?\s*$'''
+  ]

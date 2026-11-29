@@ -1,7 +1,4 @@
-/**
- * 文本发音（TTS）辅助工具。
- * 规范化 BCP-47 语言代码，消除 "auto" 导致 Web Speech API 静默失败的缺陷。
- */
+// 规范化 BCP-47 语言代码，避免 "auto" 导致 Web Speech API 静默失败
 export function normalizeLanguageCode(lang?: string | null, text?: string): string {
   const clean = (lang || '').trim().toLowerCase()
   if (clean && clean !== 'auto') {
@@ -35,7 +32,6 @@ export function normalizeLanguageCode(lang?: string | null, text?: string): stri
     }
   }
 
-  // 若无语言或为 auto，根据文本字符区段特征推断发音代码
   if (text) {
     if (/[\u3040-\u30ff]/.test(text)) return 'ja-JP'
     if (/[\uac00-\ud7af]/.test(text)) return 'ko-KR'

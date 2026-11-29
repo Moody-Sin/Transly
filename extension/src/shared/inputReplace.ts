@@ -5,9 +5,6 @@ export interface InputSelectionInfo {
   end: number
 }
 
-/**
- * 提取输入框（input / textarea）中待翻译的文本选区或完整文本。
- */
 export function getInputSelectionInfo(
   el: HTMLInputElement | HTMLTextAreaElement,
 ): InputSelectionInfo | null {
@@ -37,9 +34,6 @@ export function getInputSelectionInfo(
   }
 }
 
-/**
- * 原地替换 input 或 textarea 内容，兼容 React/Vue/Angular 受控组件原型劫持。
- */
 export function replaceInputValue(
   el: HTMLInputElement | HTMLTextAreaElement,
   newText: string,
@@ -58,7 +52,7 @@ export function replaceInputValue(
     newSelectionEnd = selection.start + newText.length
   }
 
-  // 利用原型 setter 绕过 React 内部对 value 属性的劫持与代理
+  // 调用原生原型 setter 以绕过 React 等受控组件对 value 属性的劫持
   const prototype =
     el instanceof HTMLInputElement
       ? window.HTMLInputElement.prototype
@@ -71,7 +65,6 @@ export function replaceInputValue(
     el.value = updatedValue
   }
 
-  // 触发 input 与 change 事件，确保组件状态机与 DOM 完全同步
   el.dispatchEvent(new Event('input', { bubbles: true }))
   el.dispatchEvent(new Event('change', { bubbles: true }))
 
@@ -82,9 +75,6 @@ export function replaceInputValue(
   }
 }
 
-/**
- * 智能推断输入框替换的目标语言：输入中文自动对转为英文，输入外文自动对转为中文。
- */
 export function resolveInputTargetLang(text: string, preferredLang?: string): string {
   if (preferredLang && preferredLang !== 'auto') {
     return preferredLang
